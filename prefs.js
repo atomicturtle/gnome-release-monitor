@@ -1,10 +1,9 @@
 import GObject from "gi://GObject";
-import Gtk from "gi://Gtk";
-import Adw from "gi://Adw";
+import Gtk from "gi://Gtk?version=4.0";
+import Adw from "gi://Adw?version=1";
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
-import Soup from "gi://Soup";
-imports.gi.versions.Soup = '3.0';
+import Soup from "gi://Soup?version=3.0";
 import {
     ExtensionPreferences,
 } from "resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js";
@@ -669,12 +668,12 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
         } else if (source === 'rhel-cdn') {
             const method = project.lastRelease && project.lastRelease.source_method;
             if (method === 'cdn') {
-                displayName = `rhel-${project.major}/kernel (RHEL CDN)`;
-            } else if (method === 'security-data') {
-                displayName = `rhel-${project.major}/kernel (RHSA fallback)`;
+                displayName = `rhel-${project.major}/kernel (RHEL errata)`;
             } else {
-                displayName = `rhel-${project.major}/kernel (RHEL CDN)`;
+                displayName = `rhel-${project.major}/kernel (RHEL errata)`;
             }
+        } else if (source === 'rocky-git') {
+            displayName = `rocky/${project.branch} (staging git)`;
         } else {
             displayName = `${project.owner}/${project.repo}`;
         }
@@ -692,12 +691,12 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
         }
         row.set_subtitle(subtitle);
         
-        // Version filter button (not used for rhel-cdn)
+        // Version filter button (not used for rhel-cdn / rocky-git)
         const filterButton = new Gtk.Button({
             label: project.versionFilter || 'Set Filter',
             tooltip_text: 'Set version filter (e.g., "1.0.x")',
             valign: Gtk.Align.CENTER,
-            visible: source !== 'rhel-cdn'
+            visible: source !== 'rhel-cdn' && source !== 'rocky-git'
         });
         filterButton.connect('clicked', () => {
             this._showVersionFilterDialog(group._window, group._configManager, project, group);
@@ -727,6 +726,9 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
             } else if (actualSource === 'rhel-cdn') {
                 console.log(`Removing rhel-cdn project: rhel-${project.major}/kernel`);
                 group._configManager.removeProject(project.major, null, actualSource, null);
+            } else if (actualSource === 'rocky-git') {
+                console.log(`Removing rocky-git project: rocky/${project.branch}`);
+                group._configManager.removeProject(project.branch, null, actualSource, null);
             } else {
                 console.log(`Removing GitHub project: ${project.owner}/${project.repo} (filter: ${versionFilter})`);
                 group._configManager.removeProject(project.owner, project.repo, actualSource, versionFilter);
@@ -777,6 +779,8 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
             projectIdentifier = project.projectName || project.owner || 'unknown';
         } else if (source === 'rhel-cdn') {
             projectIdentifier = `rhel-${project.major}/kernel`;
+        } else if (source === 'rocky-git') {
+            projectIdentifier = `rocky/${project.branch}`;
         } else {
             projectIdentifier = `${project.owner}/${project.repo}`;
         }
@@ -854,7 +858,8 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
         const sourceCombo = new Gtk.ComboBoxText();
         sourceCombo.append('github', 'GitHub');
         sourceCombo.append('release-monitoring', 'release-monitoring.org');
-        sourceCombo.append('rhel-cdn', 'RHEL Kernel (CDN)');
+        sourceCombo.append('rhel-cdn', 'RHEL Kernel (errata)');
+        sourceCombo.append('rocky-git', 'Rocky Kernel (staging git)');
         sourceCombo.set_active_id('github');
         box.append(sourceCombo);
         
@@ -906,6 +911,25 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
         rhelMajorCombo.append('10', 'RHEL 10');
         rhelMajorCombo.set_active_id('9');
         box.append(rhelMajorCombo);
+
+        const rockyBranchLabel = new Gtk.Label({
+            label: 'Rocky staging branch:',
+            halign: Gtk.Align.START,
+            visible: false
+        });
+        box.append(rockyBranchLabel);
+
+        const rockyBranchCombo = new Gtk.ComboBoxText({
+            visible: false
+        });
+        rockyBranchCombo.append('r8', 'r8 (current)');
+        rockyBranchCombo.append('r9', 'r9 (current)');
+        rockyBranchCombo.append('r10', 'r10 (current)');
+        rockyBranchCombo.append('r8-security', 'r8-security');
+        rockyBranchCombo.append('r9-security', 'r9-security');
+        rockyBranchCombo.append('r10-security', 'r10-security');
+        rockyBranchCombo.set_active_id('r9');
+        box.append(rockyBranchCombo);
         
         // Version filter (common to github / release-monitoring)
         const versionFilterLabel = new Gtk.Label({
@@ -925,6 +949,7 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
             const isGithub = source === 'github';
             const isRm = source === 'release-monitoring';
             const isRhel = source === 'rhel-cdn';
+            const isRocky = source === 'rocky-git';
 
             ownerLabel.set_visible(isGithub);
             ownerEntry.set_visible(isGithub);
@@ -934,8 +959,10 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
             projectNameEntry.set_visible(isRm);
             rhelMajorLabel.set_visible(isRhel);
             rhelMajorCombo.set_visible(isRhel);
-            versionFilterLabel.set_visible(!isRhel);
-            versionFilterEntry.set_visible(!isRhel);
+            rockyBranchLabel.set_visible(isRocky);
+            rockyBranchCombo.set_visible(isRocky);
+            versionFilterLabel.set_visible(!isRhel && !isRocky);
+            versionFilterEntry.set_visible(!isRhel && !isRocky);
         };
         sourceCombo.connect('changed', updateFields);
         updateFields(); // Initial state
@@ -953,7 +980,34 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
                 let projectName = projectNameEntry.get_text().trim();
                 let versionFilter = versionFilterEntry.get_text().trim() || null;
 
-                if (source === 'rhel-cdn') {
+                if (source === 'rocky-git') {
+                    const branch = rockyBranchCombo.get_active_id();
+                    if (!branch) {
+                        this._showError(window, 'Invalid input', 'Please select a Rocky staging branch.');
+                        return;
+                    }
+                    const exists = configManager.getProjects().some(
+                        p => p.source === 'rocky-git' && String(p.branch) === String(branch)
+                    );
+                    if (exists) {
+                        this._showError(window, 'Already monitored', `Rocky ${branch} is already being monitored.`);
+                        return;
+                    }
+                    configManager.addProject(null, null, null, 'rocky-git', null, null, null, null, branch);
+                    this._loadProjects(group);
+                    try {
+                        const configDir = GLib.get_user_config_dir();
+                        const signalDir = GLib.build_filenamev([configDir, 'release-monitor', 'signals']);
+                        const signalDirFile = Gio.File.new_for_path(signalDir);
+                        if (!signalDirFile.query_exists(null)) {
+                            signalDirFile.make_directory_with_parents(null);
+                        }
+                        const signalFile = Gio.File.new_for_path(GLib.build_filenamev([signalDir, 'reload']));
+                        signalFile.replace_contents('', null, false, Gio.FileCreateFlags.NONE, null);
+                    } catch (e) {
+                        console.log(`Could not create reload signal: ${e.message}`);
+                    }
+                } else if (source === 'rhel-cdn') {
                     const major = rhelMajorCombo.get_active_id();
                     if (!major) {
                         this._showError(window, 'Invalid input', 'Please select a RHEL major version.');

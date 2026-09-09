@@ -32,6 +32,15 @@
       <summary>RHEL CDN CA certificate path</summary>
       <description>Path to redhat-uep.pem. Leave empty to use ~/.config/release-monitor/certs/redhat-uep.pem when present.</description>
     </key>
+    <key name="rhel-cdn-auto-renew" type="b">
+      <default>true</default>
+      <summary>Automatically renew RHEL CDN entitlement</summary>
+      <description>When enabled, the extension renews CDN certificates via the stored Keyring credentials if CDN checks fail or certificates are near expiry. Requires Podman and prior Connect in Settings.</description>
+    </key>
+    <key name="rhel-cdn-status" type="s">
+      <default>&apos;&apos;</default>
+      <summary>Last known RHEL CDN entitlement status</summary>
+      <description>Non-secret status string set by Settings or the cert helper (connected, disconnected, error, etc.).</description>
+    </key>
   </schema>
 </schemalist>
-

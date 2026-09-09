@@ -2,6 +2,7 @@ import GObject from "gi://GObject";
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 import St from "gi://St";
+import Clutter from "gi://Clutter";
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
@@ -41,13 +42,30 @@ class ReleaseMonitorIndicator extends PanelMenu.Button {
                     });
                     return;
                 }
-                this._buildMenu();
-                // If menu opened after a left click, close it and open report window instead
-                if (this._lastButtonPress === 1) {
+
+                // GNOME 50 ClickGesture opens the menu before button-press-event
+                // can consume left-click. Read the current event so left-click
+                // still launches the report window; right-click keeps the menu.
+                let button = this._lastButtonPress;
+                try {
+                    const event = Clutter.get_current_event();
+                    if (event && typeof event.get_button === 'function') {
+                        const eventButton = event.get_button();
+                        if (eventButton)
+                            button = eventButton;
+                    }
+                } catch (e) {
+                    // ignore
+                }
+
+                if (button === 1 || button === Clutter.BUTTON_PRIMARY) {
                     this.menu.close();
                     this._openReportWindow();
                     this._lastButtonPress = null;
+                    return;
                 }
+
+                this._buildMenu();
             }
         });
         
@@ -113,6 +131,8 @@ class ReleaseMonitorIndicator extends PanelMenu.Button {
                     identifier = project.projectName || project.owner || 'unknown';
                 } else if (source === 'rhel-cdn') {
                     identifier = `rhel-${project.major}/kernel`;
+                } else if (source === 'rocky-git') {
+                    identifier = `rocky/${project.branch}`;
                 } else {
                     identifier = `${project.owner}/${project.repo}`;
                 }
@@ -151,11 +171,11 @@ class ReleaseMonitorIndicator extends PanelMenu.Button {
             const method = project.lastRelease && project.lastRelease.source_method;
             if (method === 'cdn') {
                 displayName = `rhel-${project.major}/kernel (RHEL CDN)`;
-            } else if (method === 'security-data') {
-                displayName = `rhel-${project.major}/kernel (RHSA fallback)`;
             } else {
                 displayName = `rhel-${project.major}/kernel (RHEL CDN)`;
             }
+        } else if (source === 'rocky-git') {
+            displayName = `rocky/${project.branch} (staging git)`;
         } else {
             displayName = `${project.owner}/${project.repo}`;
         }

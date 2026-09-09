@@ -5,15 +5,18 @@ import GLib from 'gi://GLib';
 import * as Logger from './logger.js';
 
 // ============================================================================
-// RedhatCdnAPI - Latest RHEL kernel from CDN BaseOS or Security Data API
+// RedhatCdnAPI - Latest RHEL kernel from Hydra errata (RHSA/RHBA/RHEA)
 // ============================================================================
 export const RedhatCdnAPI = class {
     constructor(certPath = null, keyPath = null, caPath = null) {
         this.session = new Soup.Session();
+        this.session.timeout = 60;
+        this.cdnSession = new Soup.Session();
+        this.cdnSession.timeout = 60;
         this.certPath = certPath;
         this.keyPath = keyPath;
         this.caPath = caPath;
-        this.securityDataBase = 'https://access.redhat.com/hydra/rest/securitydata';
+        this.hydraSearchBase = 'https://access.redhat.com/hydra/rest/search/kcs';
         this._configureTls();
     }
 
@@ -88,8 +91,8 @@ export const RedhatCdnAPI = class {
         try {
             if (caPath && Gio.File.new_for_path(caPath).query_exists(null)) {
                 const tlsDb = Gio.TlsFileDatabase.new(caPath);
-                this.session.set_tls_database(tlsDb);
-                Logger.debug(`RedhatCdnAPI: using CA database ${caPath}`);
+                this.cdnSession.set_tls_database(tlsDb);
+                Logger.debug(`RedhatCdnAPI: CDN session using CA database ${caPath}`);
             }
         } catch (e) {
             Logger.warn(`RedhatCdnAPI: could not set TLS CA database: ${e.message}`);
@@ -118,18 +121,42 @@ export const RedhatCdnAPI = class {
         }
         const cert = Gio.TlsCertificate.new_from_files(certPath, keyPath);
         message.set_tls_client_certificate(cert);
+        // libsoup emits this during the TLS handshake; set the cert there too so
+        // the client certificate is actually offered to cdn.redhat.com.
+        try {
+            message.connect('request-certificate', (msg) => {
+                msg.set_tls_client_certificate(cert);
+            });
+        } catch (e) {
+            Logger.debug(`RedhatCdnAPI: request-certificate signal: ${e.message}`);
+        }
     }
 
-    _sendAndRead(url, useClientCert = false) {
+    _sendAndRead(url, useClientCert = false, extraHeaders = null) {
         const message = Soup.Message.new('GET', url);
-        message.request_headers.append('User-Agent', 'GNOME-Release-Monitor');
-        message.request_headers.append('Accept', '*/*');
+        const userAgent = extraHeaders && extraHeaders['User-Agent']
+            ? extraHeaders['User-Agent']
+            : 'libdnf (Release Monitor; generic; Linux.x86_64)';
+        const accept = extraHeaders && extraHeaders.Accept
+            ? extraHeaders.Accept
+            : '*/*';
+        message.request_headers.append('User-Agent', userAgent);
+        message.request_headers.append('Accept', accept);
+        try {
+            if (message.set_force_http1) {
+                message.set_force_http1(true);
+            }
+        } catch (e) {
+            // Older libsoup — HTTP version is not controllable
+        }
         if (useClientCert) {
             this._applyClientCert(message);
         }
 
+        const session = useClientCert ? this.cdnSession : this.session;
+
         return new Promise((resolve, reject) => {
-            this.session.send_and_read_async(
+            session.send_and_read_async(
                 message,
                 GLib.PRIORITY_DEFAULT,
                 null,
@@ -145,21 +172,6 @@ export const RedhatCdnAPI = class {
                 }
             );
         });
-    }
-
-    _gunzip(data) {
-        const memIn = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data));
-        const converter = Gio.ZlibDecompressor.new(Gio.ZlibCompressorFormat.GZIP);
-        const converterStream = Gio.ConverterInputStream.new(memIn, converter);
-        // Prefer splice: Gio.InputStream.read(Uint8Array) is not introspectable on some GJS builds
-        const memOut = Gio.MemoryOutputStream.new_resizable();
-        memOut.splice(
-            converterStream,
-            Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET,
-            null
-        );
-        const outBytes = memOut.steal_as_bytes();
-        return outBytes.get_data();
     }
 
     _bytesToString(data) {
@@ -230,112 +242,6 @@ export const RedhatCdnAPI = class {
         return this._compareSegment(a.release, b.release);
     }
 
-    _parsePackageXmlChunk(chunk) {
-        const nameMatch = chunk.match(/<name>([^<]+)<\/name>/);
-        if (!nameMatch || nameMatch[1] !== 'kernel') {
-            return null;
-        }
-        const archMatch = chunk.match(/<arch>([^<]+)<\/arch>/);
-        const epochMatch = chunk.match(/<version[^>]*epoch="([^"]*)"/);
-        const verMatch = chunk.match(/<version[^>]*ver="([^"]*)"/);
-        const relMatch = chunk.match(/<version[^>]*rel="([^"]*)"/);
-        const timeMatch = chunk.match(/<time[^>]*file="(\d+)"/);
-        const locMatch = chunk.match(/<location[^>]*href="([^"]*)"/);
-        if (!verMatch || !relMatch) {
-            return null;
-        }
-        return {
-            name: 'kernel',
-            arch: archMatch ? archMatch[1] : 'x86_64',
-            epoch: parseInt(epochMatch ? epochMatch[1] : '0', 10) || 0,
-            version: verMatch[1],
-            release: relMatch[1],
-            fileTime: timeMatch ? parseInt(timeMatch[1], 10) : 0,
-            location: locMatch ? locMatch[1] : null,
-        };
-    }
-
-    _newestKernelFromPrimaryXml(xmlText) {
-        const packages = [];
-        const re = /<package\b[\s\S]*?<\/package>/g;
-        let match;
-        while ((match = re.exec(xmlText)) !== null) {
-            const pkg = this._parsePackageXmlChunk(match[0]);
-            if (pkg && pkg.arch !== 'src') {
-                packages.push(pkg);
-            }
-        }
-        if (packages.length === 0) {
-            return null;
-        }
-        packages.sort((a, b) => this.compareEvr(b, a));
-        return packages[0];
-    }
-
-    _parseRepomdPrimaryHref(repomdXml) {
-        // Prefer primary metadata (not primary_db)
-        const re = /<data\s+type="primary">[\s\S]*?<location[^>]*href="([^"]+)"[\s\S]*?<\/data>/;
-        const match = repomdXml.match(re);
-        return match ? match[1] : null;
-    }
-
-    async _getLatestFromCdn(major, arch = 'x86_64') {
-        if (!this._hasClientCerts()) {
-            throw new Error('No RHEL CDN entitlement certificate configured');
-        }
-
-        const base = this._repoBase(major, arch);
-        const repomdUrl = `${base}repodata/repomd.xml`;
-        Logger.info(`RedhatCdnAPI: fetching ${repomdUrl}`);
-        const repomdRes = await this._sendAndRead(repomdUrl, true);
-        if (repomdRes.status !== 200 || !repomdRes.data) {
-            throw new Error(`CDN repomd.xml HTTP ${repomdRes.status}`);
-        }
-
-        const repomdXml = this._bytesToString(repomdRes.data);
-        const primaryHref = this._parseRepomdPrimaryHref(repomdXml);
-        if (!primaryHref) {
-            throw new Error('Could not find primary metadata in repomd.xml');
-        }
-
-        const primaryUrl = primaryHref.startsWith('http')
-            ? primaryHref
-            : `${base}${primaryHref}`;
-        Logger.info(`RedhatCdnAPI: fetching primary ${primaryUrl}`);
-        const primaryRes = await this._sendAndRead(primaryUrl, true);
-        if (primaryRes.status !== 200 || !primaryRes.data) {
-            throw new Error(`CDN primary metadata HTTP ${primaryRes.status}`);
-        }
-
-        let xmlBytes = primaryRes.data;
-        if (primaryHref.endsWith('.gz')) {
-            xmlBytes = this._gunzip(primaryRes.data);
-        }
-        const xmlText = this._bytesToString(xmlBytes);
-        const newest = this._newestKernelFromPrimaryXml(xmlText);
-        if (!newest) {
-            throw new Error('No kernel package found in CDN primary metadata');
-        }
-
-        const tagName = `${newest.version}-${newest.release}`;
-        const publishedAt = newest.fileTime
-            ? new Date(newest.fileTime * 1000).toISOString()
-            : new Date().toISOString();
-        const htmlUrl = newest.location
-            ? (newest.location.startsWith('http') ? newest.location : `${base}${newest.location}`)
-            : `https://access.redhat.com/downloads/content/package-latest?name=kernel`;
-
-        return {
-            tag_name: tagName,
-            version: tagName,
-            name: `RHEL ${major} kernel ${tagName}`,
-            published_at: publishedAt,
-            html_url: htmlUrl,
-            body: `Latest kernel from RHEL ${major} BaseOS CDN (${arch}).`,
-            source_method: 'cdn',
-        };
-    }
-
     _majorMatchesPackage(pkg, major) {
         const m = String(major);
         // Match .el8 / .el8_ / .el9 / .el9_4 / .el10 / .el10_
@@ -343,10 +249,17 @@ export const RedhatCdnAPI = class {
         return re.test(pkg);
     }
 
+    _normalizeHydraPackage(pkg) {
+        let name = String(pkg || '').trim();
+        if (name.endsWith('.rpm')) {
+            name = name.slice(0, -4);
+        }
+        return name;
+    }
+
     _extractKernelNvra(pkg) {
-        // Examples:
-        // kernel-0:5.14.0-427.138.1.el9_4.x86_64
-        // kernel-5.14.0-427.138.1.el9_4.x86_64
+        // Hydra portal_package: kernel-5.14.0-687.44.1.el9_8.x86_64.rpm
+        // Security Data:        kernel-0:5.14.0-427.138.1.el9_4.x86_64
         const match = pkg.match(
             /^kernel-(?:(\d+):)?([^-]+)-(.+)\.(x86_64|aarch64|ppc64le|s390x)$/
         );
@@ -357,6 +270,7 @@ export const RedhatCdnAPI = class {
             epoch: parseInt(match[1] || '0', 10) || 0,
             version: match[2],
             release: match[3],
+            arch: match[4],
         };
     }
 
@@ -366,29 +280,48 @@ export const RedhatCdnAPI = class {
             !/^kernel-(?:core|modules|devel|headers|tools|doc|debug|rt|abi|uki|64k|zfcpdump|bootwrapper|kdump)/.test(pkg);
     }
 
-    async _getLatestFromSecurityData(major) {
-        const url = `${this.securityDataBase}/csaf.json?package=kernel&created_days_ago=60&per_page=100`;
-        Logger.info(`RedhatCdnAPI: Security Data fallback ${url}`);
-        const res = await this._sendAndRead(url, false);
+    _hydraKernelSearchUrl() {
+        // Same KCS search distro-tools apollo/rherrata uses. Include RHBA/RHEA,
+        // not only RHSA. Do not encode '*' — Solr needs the wildcard literal.
+        return (
+            `${this.hydraSearchBase}?q=portal_package:kernel*` +
+            '&rows=100&sort=portal_publication_date+desc&start=0' +
+            '&fq=documentKind:Errata&fq=detectedProducts:rhel'
+        );
+    }
+
+    async _getLatestFromHydra(major, arch = 'x86_64') {
+        const url = this._hydraKernelSearchUrl();
+        Logger.info(`RedhatCdnAPI: Hydra errata search ${url}`);
+        const res = await this._sendAndRead(url, false, {
+            'User-Agent':
+                'Mozilla/5.0 (X11; Fedora; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/114.0',
+            Accept: 'application/json',
+        });
         if (res.status !== 200 || !res.data) {
-            throw new Error(`Security Data API HTTP ${res.status}`);
+            throw new Error(`Hydra errata search HTTP ${res.status}`);
         }
 
-        let advisories;
+        let body;
         try {
-            advisories = JSON.parse(this._bytesToString(res.data));
+            body = JSON.parse(this._bytesToString(res.data));
         } catch (e) {
-            throw new Error(`Failed to parse Security Data response: ${e.message}`);
+            throw new Error(`Failed to parse Hydra response: ${e.message}`);
         }
-        if (!Array.isArray(advisories) || advisories.length === 0) {
-            return null;
+
+        const docs = body && body.response && Array.isArray(body.response.docs)
+            ? body.response.docs
+            : [];
+        if (docs.length === 0) {
+            throw new Error('Hydra errata search returned no kernel advisories');
         }
 
         let best = null;
         let bestMeta = null;
-        for (const advisory of advisories) {
-            const packages = advisory.released_packages || [];
-            for (const pkg of packages) {
+        for (const advisory of docs) {
+            const packages = advisory.portal_package || [];
+            for (const raw of packages) {
+                const pkg = this._normalizeHydraPackage(raw);
                 if (!this._isMainKernelPackage(pkg)) {
                     continue;
                 }
@@ -396,7 +329,7 @@ export const RedhatCdnAPI = class {
                     continue;
                 }
                 const evr = this._extractKernelNvra(pkg);
-                if (!evr) {
+                if (!evr || evr.arch !== arch) {
                     continue;
                 }
                 if (!best || this.compareEvr(evr, best) > 0) {
@@ -407,21 +340,25 @@ export const RedhatCdnAPI = class {
         }
 
         if (!best || !bestMeta) {
-            return null;
+            throw new Error(
+                `No kernel package for RHEL ${major} ${arch} in recent Hydra errata`
+            );
         }
 
         const tagName = `${best.version}-${best.release}`;
-        const rhsa = bestMeta.RHSA || '';
+        const advisoryId = bestMeta.id || '';
+        const htmlUrl = bestMeta.view_uri
+            || (advisoryId ? `https://access.redhat.com/errata/${advisoryId}` : '');
+        const kind = bestMeta.portal_advisory_type || 'Errata';
         return {
             tag_name: tagName,
             version: tagName,
             name: `RHEL ${major} kernel ${tagName}`,
-            published_at: bestMeta.released_on || new Date().toISOString(),
-            html_url: rhsa
-                ? `https://access.redhat.com/errata/${rhsa}`
-                : 'https://access.redhat.com/security/security-updates/',
-            body: `${rhsa} (${bestMeta.severity || 'unknown'}): kernel ${tagName} via Red Hat Security Data API.`,
-            source_method: 'security-data',
+            published_at: bestMeta.portal_publication_date || new Date().toISOString(),
+            html_url: htmlUrl || 'https://access.redhat.com/security/security-updates/',
+            body: `${advisoryId} (${kind}): kernel ${tagName} via Red Hat Hydra errata.`,
+            source_method: 'hydra',
+            advisory_id: advisoryId,
         };
     }
 
@@ -431,8 +368,168 @@ export const RedhatCdnAPI = class {
             throw new Error(`Unsupported RHEL major version: ${major}`);
         }
 
-        // CDN only — no Security Data fallback. RHSA-only misses RHBA kernels and is
-        // the wrong signal for rebuilding Rocky from shipping RHEL NEVRAs.
-        return await this._getLatestFromCdn(majorStr, arch || 'x86_64');
+        // Public Hydra JSON — no entitlement, no primary.xml. Still spawn from
+        // gnome-shell via rhelCdnFetch.js so Soup I/O stays off the compositor.
+        return await this._getLatestFromHydra(majorStr, arch || 'x86_64');
+    }
+
+    /**
+     * Parse PEM notAfter via openssl (async subprocess).
+     *
+     * @param {string} certPath
+     * @returns {Promise<Date|null>}
+     */
+    _parseCertNotAfter(certPath) {
+        return new Promise((resolve) => {
+            try {
+                const proc = Gio.Subprocess.new(
+                    ['openssl', 'x509', '-in', certPath, '-noout', '-enddate'],
+                    Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+                );
+                proc.communicate_utf8_async(null, null, (p, result) => {
+                    try {
+                        const [, stdout] = p.communicate_utf8_finish(result);
+                        // notAfter=Jul 21 14:39:29 2027 GMT
+                        const match = (stdout || '').match(/notAfter=(.+)/);
+                        if (!match) {
+                            resolve(null);
+                            return;
+                        }
+                        const date = new Date(match[1].trim());
+                        resolve(Number.isNaN(date.getTime()) ? null : date);
+                    } catch (e) {
+                        resolve(null);
+                    }
+                });
+            } catch (e) {
+                resolve(null);
+            }
+        });
+    }
+
+    /**
+     * Certificate and CDN health probe.
+     *
+     * @param {object} [opts]
+     * @param {boolean} [opts.liveProbe=true] - Hit BaseOS repomd.xml with client cert
+     * @param {string} [opts.major='9'] - Major used for live canary
+     * @param {number} [opts.warnDays=7] - Near-expiry warning window
+     * @returns {Promise<{ok: boolean, status: string, message: string, notAfter: string|null, httpStatus: number|null}>}
+     */
+    async getCertHealth({liveProbe = true, major = '9', warnDays = 7} = {}) {
+        const {certPath, keyPath, caPath} = this._resolvePaths();
+        if (!certPath || !keyPath) {
+            return {
+                ok: false,
+                status: 'missing',
+                message: 'No RHEL CDN entitlement certificate configured',
+                notAfter: null,
+                httpStatus: null,
+            };
+        }
+        if (!Gio.File.new_for_path(certPath).query_exists(null) ||
+            !Gio.File.new_for_path(keyPath).query_exists(null)) {
+            return {
+                ok: false,
+                status: 'missing',
+                message: 'Entitlement certificate files not found',
+                notAfter: null,
+                httpStatus: null,
+            };
+        }
+
+        try {
+            Gio.TlsCertificate.new_from_files(certPath, keyPath);
+        } catch (e) {
+            return {
+                ok: false,
+                status: 'invalid',
+                message: `Certificate could not be loaded: ${e.message}`,
+                notAfter: null,
+                httpStatus: null,
+            };
+        }
+
+        const notAfter = await this._parseCertNotAfter(certPath);
+        if (notAfter) {
+            const now = Date.now();
+            if (notAfter.getTime() <= now) {
+                return {
+                    ok: false,
+                    status: 'expired',
+                    message: `Entitlement certificate expired on ${notAfter.toISOString()}`,
+                    notAfter: notAfter.toISOString(),
+                    httpStatus: null,
+                };
+            }
+            const warnMs = warnDays * 24 * 60 * 60 * 1000;
+            if (notAfter.getTime() - now < warnMs) {
+                // Near expiry still "ok" for static check; live probe may still work
+                if (!liveProbe) {
+                    return {
+                        ok: true,
+                        status: 'expiring',
+                        message: `Certificate expires soon (${notAfter.toISOString()})`,
+                        notAfter: notAfter.toISOString(),
+                        httpStatus: null,
+                    };
+                }
+            }
+        }
+
+        if (!liveProbe) {
+            return {
+                ok: true,
+                status: 'ok',
+                message: 'Certificate files present',
+                notAfter: notAfter ? notAfter.toISOString() : null,
+                httpStatus: null,
+            };
+        }
+
+        try {
+            if (caPath) {
+                this._configureTls();
+            }
+            const url = `${this._repoBase(major)}repodata/repomd.xml`;
+            const res = await this._sendAndRead(url, true);
+            if (res.status === 200) {
+                return {
+                    ok: true,
+                    status: notAfter && (notAfter.getTime() - Date.now() < warnDays * 86400000)
+                        ? 'expiring'
+                        : 'ok',
+                    message: notAfter && (notAfter.getTime() - Date.now() < warnDays * 86400000)
+                        ? `CDN OK; certificate expires soon (${notAfter.toISOString()})`
+                        : 'CDN entitlement OK',
+                    notAfter: notAfter ? notAfter.toISOString() : null,
+                    httpStatus: 200,
+                };
+            }
+            if (res.status === 401 || res.status === 403) {
+                return {
+                    ok: false,
+                    status: 'cdn_auth',
+                    message: `CDN rejected entitlement (HTTP ${res.status}). Consumer may be deleted — Connect / Renew in Settings.`,
+                    notAfter: notAfter ? notAfter.toISOString() : null,
+                    httpStatus: res.status,
+                };
+            }
+            return {
+                ok: false,
+                status: 'cdn_error',
+                message: `CDN probe HTTP ${res.status}`,
+                notAfter: notAfter ? notAfter.toISOString() : null,
+                httpStatus: res.status,
+            };
+        } catch (e) {
+            return {
+                ok: false,
+                status: 'network',
+                message: `CDN probe failed: ${e.message}`,
+                notAfter: notAfter ? notAfter.toISOString() : null,
+                httpStatus: null,
+            };
+        }
     }
 };
