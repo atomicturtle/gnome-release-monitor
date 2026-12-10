@@ -4,6 +4,8 @@ A GNOME Shell extension that watches projects for new releases and notifies you 
 
 Supports GNOME Shell 45–51.
 
+![Release Monitor project report](screenshot.png)
+
 ## Features
 
 - Watch several projects at once
