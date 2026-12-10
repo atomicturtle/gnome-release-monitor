@@ -7,7 +7,9 @@ import { ConfigManager } from "./configManager.js";
 import { GitHubAPI } from "./githubAPI.js";
 import { ReleaseMonitoringAPI } from "./releaseMonitoringAPI.js";
 import { RedhatCdnAPI } from "./redhatCdnAPI.js";
+import { RockyGitAPI } from "./rockyGitAPI.js";
 import { ReleaseMonitorIndicator } from "./indicator.js";
+import * as RhelCredentials from "./rhelCredentials.js";
 import * as Logger from "./logger.js";
 
 // ============================================================================
@@ -21,6 +23,7 @@ export default class ReleaseMonitorExtension extends Extension {
         this.githubAPI = null;
         this.releaseMonitoringAPI = null;
         this.redhatCdnAPI = null;
+        this.rockyGitAPI = null;
         this.indicator = null;
         this.checkInterval = null;
         this.settings = null;
@@ -30,6 +33,13 @@ export default class ReleaseMonitorExtension extends Extension {
         this._settingsWindowProcessId = null; // Track settings window process
         this._prefsProcessId = null; // Track preferences window process (gnome-extensions prefs)
         this._reloadInProgress = false;
+        this._rhelRenewProc = null;
+        this._rhelRenewInProgress = false;
+        this._sessionGen = 0;
+        this._lastRhelRenewAttempt = 0;
+        this._lastRhelRenewNotify = 0;
+        this._checkInProgress = false;
+        this._rhelFetchProc = null;
     }
 
     enable() {
@@ -53,6 +63,7 @@ export default class ReleaseMonitorExtension extends Extension {
                 this._getRhelCdnSetting('rhel-cdn-key-path'),
                 this._getRhelCdnSetting('rhel-cdn-ca-path')
             );
+            this.rockyGitAPI = new RockyGitAPI();
             
             // Defer indicator creation to avoid blocking
             GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
@@ -73,6 +84,9 @@ export default class ReleaseMonitorExtension extends Extension {
                 return false; // Don't repeat
             });
             
+            // Drop stale IPC signals left from a previous session before watching
+            this._clearStaleSignalFiles();
+
             // Watch for signals from other processes (reload, settings, etc.)
             this._startSignalMonitor();
             
@@ -294,6 +308,25 @@ export default class ReleaseMonitorExtension extends Extension {
         this._addIndicatorToPanel();
     }
 
+    _clearStaleSignalFiles() {
+        try {
+            this.configManager._ensureSignalDir();
+            for (const name of ['reload', 'open-settings', 'update-settings', 'certs-updated']) {
+                const signalFile = this.configManager.getSignalFile(name);
+                if (signalFile.query_exists(null)) {
+                    try {
+                        signalFile.delete(null);
+                        Logger.debug(`Cleared stale signal file: ${name}`);
+                    } catch (e) {
+                        Logger.warn(`Could not clear stale signal ${name}: ${e.message}`);
+                    }
+                }
+            }
+        } catch (e) {
+            Logger.warn(`_clearStaleSignalFiles: ${e.message}`);
+        }
+    }
+
     _startSignalMonitor() {
         // Get signal directory from config manager
         const signalsDir = this.configManager._getSignalDirectory();
@@ -311,9 +344,9 @@ export default class ReleaseMonitorExtension extends Extension {
             monitor.connect('changed', (monitor, file, otherFile, eventType) => {
                 try {
                     // Handle create and content-change so `touch reload` works when file already exists
+                    // Ignore CHANGED (fires per-write on some backends and can storm).
                     if (eventType === Gio.FileMonitorEvent.CREATED ||
-                        eventType === Gio.FileMonitorEvent.CHANGES_DONE_HINT ||
-                        eventType === Gio.FileMonitorEvent.CHANGED) {
+                        eventType === Gio.FileMonitorEvent.CHANGES_DONE_HINT) {
                         const basename = file.get_basename();
                         
                         if (basename === 'reload') {
@@ -322,6 +355,8 @@ export default class ReleaseMonitorExtension extends Extension {
                             this._handleOpenSettingsSignal(file);
                         } else if (basename === 'update-settings') {
                             this._handleUpdateSettingsSignal(file);
+                        } else if (basename === 'certs-updated') {
+                            this._handleCertsUpdatedSignal(file);
                         }
                     }
                 } catch (e) {
@@ -389,7 +424,56 @@ export default class ReleaseMonitorExtension extends Extension {
             Logger.warn(`Error handling settings update signal: ${e.message}`);
         }
     }
-    
+
+    _handleCertsUpdatedSignal(signalFile) {
+        try {
+            Logger.info('certs-updated signal detected; refreshing CDN paths and rechecking...');
+            this._readCertsStatusFile();
+            if (this.redhatCdnAPI) {
+                this.redhatCdnAPI.setCertificatePaths(
+                    this._getRhelCdnSetting('rhel-cdn-cert-path'),
+                    this._getRhelCdnSetting('rhel-cdn-key-path'),
+                    this._getRhelCdnSetting('rhel-cdn-ca-path')
+                );
+            }
+            this.configManager.load();
+            this.checkForUpdates().catch((e) => {
+                Logger.warn(`certs-updated recheck failed: ${e.message}`);
+            });
+            try {
+                signalFile.delete(null);
+            } catch (e) {
+                Logger.warn(`Could not delete certs-updated signal: ${e.message}`);
+            }
+        } catch (e) {
+            Logger.warn(`Error handling certs-updated signal: ${e.message}`);
+        }
+    }
+
+    _readCertsStatusFile() {
+        try {
+            const statusFile = this.configManager.getSignalFile('certs-status.json');
+            if (!statusFile.query_exists(null)) {
+                return;
+            }
+            const [success, contents] = statusFile.load_contents(null);
+            if (!success) {
+                return;
+            }
+            const decoder = new TextDecoder('utf-8');
+            const data = JSON.parse(decoder.decode(contents));
+            if (data && data.status) {
+                try {
+                    this.settings.set_string('rhel-cdn-status', String(data.status));
+                } catch (e) {
+                    Logger.debug(`Could not set rhel-cdn-status: ${e.message}`);
+                }
+            }
+        } catch (e) {
+            Logger.debug(`_readCertsStatusFile: ${e.message}`);
+        }
+    }
+
     _getRhelCdnSetting(key) {
         try {
             return this.settings.get_string(key) || '';
@@ -397,6 +481,255 @@ export default class ReleaseMonitorExtension extends Extension {
             Logger.warn(`Could not read ${key}: ${e.message}`);
             return '';
         }
+    }
+
+    _getRhelAutoRenew() {
+        try {
+            return this.settings.get_boolean('rhel-cdn-auto-renew');
+        } catch (e) {
+            return true;
+        }
+    }
+
+    /**
+     * Spawn rhelCertHelper.js for refresh/renew. Cancels prior helper if any.
+     *
+     * @param {string} mode - setup|renew|refresh|disconnect
+     * @returns {Promise<boolean>}
+     */
+    async _spawnRhelCertHelper(mode) {
+        if (this._rhelRenewInProgress) {
+            return false;
+        }
+
+        const helperPath = GLib.build_filenamev([this.path, 'rhelCertHelper.js']);
+        if (!Gio.File.new_for_path(helperPath).query_exists(null)) {
+            Logger.warn(`rhelCertHelper.js not found at ${helperPath}`);
+            return false;
+        }
+        if (!RhelCredentials.podmanAvailable()) {
+            Logger.warn('Podman not available for RHEL cert renew');
+            return false;
+        }
+
+        let creds = null;
+        if (mode === 'setup' || mode === 'renew') {
+            creds = await RhelCredentials.lookupAsync();
+            if (!creds) {
+                return false;
+            }
+        }
+
+        const sessionGen = this._sessionGen;
+        this._rhelRenewInProgress = true;
+        return new Promise((resolve) => {
+            try {
+                const launcher = new Gio.SubprocessLauncher({
+                    flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+                });
+                if (creds) {
+                    launcher.setenv('RH_USER', creds.username, true);
+                    launcher.setenv('RH_PASSWORD', creds.password, true);
+                }
+                launcher.setenv('UNREGISTER_AFTER', '0', true);
+                const effectiveMode = mode === 'renew' ? 'renew' : mode;
+                const proc = launcher.spawnv([
+                    'gjs', '-m', helperPath, this.path, effectiveMode,
+                ]);
+                this._rhelRenewProc = proc;
+                // Drain both pipes. wait_async alone deadlocks once the
+                // helper fills the 64KiB pipe buffer.
+                proc.communicate_utf8_async(null, null, (p, result) => {
+                    if (this._rhelRenewProc === p) {
+                        this._rhelRenewProc = null;
+                    }
+                    if (sessionGen !== this._sessionGen) {
+                        resolve(false);
+                        return;
+                    }
+                    this._rhelRenewInProgress = false;
+                    try {
+                        const [, stdout, stderr] = p.communicate_utf8_finish(result);
+                        const ok = p.get_successful();
+                        let detail = ((stderr || '') + '\n' + (stdout || '')).trim();
+                        if (creds && creds.password && detail.includes(creds.password)) {
+                            detail = detail.split(creds.password).join('[redacted]');
+                        }
+                        const last = detail.split('\n').filter(Boolean).pop() || '';
+                        Logger.info(`_spawnRhelCertHelper mode=${effectiveMode} exit=${p.get_exit_status()} ${last}`);
+                        if (ok) {
+                            this._readCertsStatusFile();
+                            if (this.redhatCdnAPI) {
+                                this.redhatCdnAPI.setCertificatePaths(
+                                    this._getRhelCdnSetting('rhel-cdn-cert-path'),
+                                    this._getRhelCdnSetting('rhel-cdn-key-path'),
+                                    this._getRhelCdnSetting('rhel-cdn-ca-path')
+                                );
+                            }
+                        }
+                        resolve(ok);
+                    } catch (e) {
+                        Logger.warn(`_spawnRhelCertHelper wait failed: ${e.message}`);
+                        resolve(false);
+                    }
+                });
+            } catch (e) {
+                this._rhelRenewInProgress = false;
+                this._rhelRenewProc = null;
+                Logger.warn(`_spawnRhelCertHelper spawn failed: ${e.message}`);
+                resolve(false);
+            }
+        });
+    }
+
+    /**
+     * Fetch latest RHEL kernel via a helper process so Hydra I/O stays
+     * off gnome-shell's main loop.
+     *
+     * @param {string} major
+     * @param {string} [arch]
+     * @returns {Promise<object>}
+     */
+    _spawnRhelCdnFetch(major, arch = 'x86_64') {
+        const helperPath = GLib.build_filenamev([this.path, 'rhelCdnFetch.js']);
+        if (!Gio.File.new_for_path(helperPath).query_exists(null)) {
+            return Promise.reject(new Error(`rhelCdnFetch.js not found at ${helperPath}`));
+        }
+
+        const {certPath, keyPath, caPath} = this.redhatCdnAPI
+            ? this.redhatCdnAPI._resolvePaths()
+            : {certPath: '', keyPath: '', caPath: ''};
+
+        const sessionGen = this._sessionGen;
+        return new Promise((resolve, reject) => {
+            try {
+                const launcher = new Gio.SubprocessLauncher({
+                    flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+                });
+                if (certPath) {
+                    launcher.setenv('CERT', certPath, true);
+                }
+                if (keyPath) {
+                    launcher.setenv('KEY', keyPath, true);
+                }
+                if (caPath) {
+                    launcher.setenv('CA', caPath, true);
+                }
+                const proc = launcher.spawnv([
+                    'gjs', '-m', helperPath, String(major), arch || 'x86_64',
+                ]);
+                this._rhelFetchProc = proc;
+                proc.communicate_utf8_async(null, null, (p, result) => {
+                    if (this._rhelFetchProc === p) {
+                        this._rhelFetchProc = null;
+                    }
+                    if (sessionGen !== this._sessionGen) {
+                        reject(new Error('Extension disabled'));
+                        return;
+                    }
+                    try {
+                        const [, stdout, stderr] = p.communicate_utf8_finish(result);
+                        if (!p.get_successful()) {
+                            const msg = (stderr || stdout || 'RHEL kernel fetch failed').trim().split('\n').pop();
+                            reject(new Error(msg));
+                            return;
+                        }
+                        const text = (stdout || '').trim();
+                        if (!text) {
+                            reject(new Error('RHEL kernel fetch returned empty output'));
+                            return;
+                        }
+                        resolve(JSON.parse(text));
+                    } catch (e) {
+                        reject(e);
+                    }
+                });
+            } catch (e) {
+                this._rhelFetchProc = null;
+                reject(e);
+            }
+        });
+    }
+
+    async _maybeRenewRhelEntitlement(reason) {
+        const sessionGen = this._sessionGen;
+        const now = GLib.get_monotonic_time();
+        // Debounce full renew cycles (refresh+renew) to at most once per 10 minutes
+        if (now - this._lastRhelRenewAttempt < 10 * 60 * 1000 * 1000) {
+            Logger.info(`_maybeRenewRhelEntitlement: debounced (${reason})`);
+            return;
+        }
+
+        if (this._getRhelCdnSetting('rhel-cdn-status') === 'disconnected') {
+            Logger.info(`_maybeRenewRhelEntitlement: skipped, entitlement disconnected (${reason})`);
+            return;
+        }
+
+        if (!this._getRhelAutoRenew()) {
+            this._notifyRhelRenewNeeded(reason);
+            return;
+        }
+        const creds = await RhelCredentials.lookupAsync();
+        if (sessionGen !== this._sessionGen) {
+            return;
+        }
+        if (!creds) {
+            this._notifyRhelRenewNeeded(reason);
+            return;
+        }
+
+        this._lastRhelRenewAttempt = now;
+        Logger.info(`Attempting RHEL CDN auto-renew (${reason})`);
+        // Try refresh first (no password needed if container still registered)
+        let ok = await this._spawnRhelCertHelper('refresh');
+        if (sessionGen !== this._sessionGen) {
+            return;
+        }
+        if (!ok) {
+            this._readCertsStatusFile();
+            if (this._getRhelCdnSetting('rhel-cdn-status') === 'disconnected') {
+                Logger.info('_maybeRenewRhelEntitlement: disconnect won the race, not re-registering');
+                return;
+            }
+            if (!(await RhelCredentials.lookupAsync())) {
+                return;
+            }
+            if (sessionGen !== this._sessionGen) {
+                return;
+            }
+            ok = await this._spawnRhelCertHelper('renew');
+        }
+        if (sessionGen !== this._sessionGen) {
+            return;
+        }
+        if (ok) {
+            try {
+                this.settings.set_string('rhel-cdn-status', 'connected');
+            } catch (e) {
+                // ignore
+            }
+            Main.notify('Release Monitor', 'RHEL CDN entitlement renewed');
+        } else {
+            this._notifyRhelRenewNeeded(reason);
+        }
+    }
+
+    _notifyRhelRenewNeeded(reason) {
+        const now = GLib.get_monotonic_time();
+        // At most one notification per hour
+        if (now - this._lastRhelRenewNotify < 60 * 60 * 1000 * 1000) {
+            return;
+        }
+        this._lastRhelRenewNotify = now;
+        try {
+            this.settings.set_string('rhel-cdn-status', 'error');
+        } catch (e) {
+            // ignore
+        }
+        Main.notify(
+            'Release Monitor',
+            `RHEL CDN needs attention (${reason}). Open Settings → Connect / Renew.`
+        );
     }
 
     _openSettingsWindow() {
@@ -446,6 +779,13 @@ export default class ReleaseMonitorExtension extends Extension {
             const certPath = this._getRhelCdnSetting('rhel-cdn-cert-path');
             const keyPath = this._getRhelCdnSetting('rhel-cdn-key-path');
             const caPath = this._getRhelCdnSetting('rhel-cdn-ca-path');
+            const autoRenew = this._getRhelAutoRenew() ? '1' : '0';
+            let cdnStatus = '';
+            try {
+                cdnStatus = this.settings.get_string('rhel-cdn-status') || '';
+            } catch (e) {
+                cdnStatus = '';
+            }
             
             Logger.info(`_openSettingsWindow: Launching ${settingsWindowScript} with interval=${currentInterval}, position=${currentPosition}, apiToken=${currentApiToken ? '***' : '(empty)'}`);
             
@@ -459,7 +799,9 @@ export default class ReleaseMonitorExtension extends Extension {
                     currentApiToken,
                     certPath,
                     keyPath,
-                    caPath
+                    caPath,
+                    autoRenew,
+                    cdnStatus
                 ],
                 null,
                 GLib.SpawnFlags.SEARCH_PATH | GLib.SpawnFlags.DO_NOT_REAP_CHILD,
@@ -531,6 +873,20 @@ export default class ReleaseMonitorExtension extends Extension {
                     }
                     if (settingsData.rhelCdnCaPath !== undefined) {
                         this.settings.set_string('rhel-cdn-ca-path', settingsData.rhelCdnCaPath || '');
+                    }
+                    if (settingsData.rhelCdnAutoRenew !== undefined) {
+                        try {
+                            this.settings.set_boolean('rhel-cdn-auto-renew', Boolean(settingsData.rhelCdnAutoRenew));
+                        } catch (e) {
+                            Logger.warn(`Could not set rhel-cdn-auto-renew: ${e.message}`);
+                        }
+                    }
+                    if (settingsData.rhelCdnStatus !== undefined) {
+                        try {
+                            this.settings.set_string('rhel-cdn-status', String(settingsData.rhelCdnStatus || ''));
+                        } catch (e) {
+                            Logger.warn(`Could not set rhel-cdn-status: ${e.message}`);
+                        }
                     }
                     if (this.redhatCdnAPI && (
                         settingsData.rhelCdnCertPath !== undefined ||
@@ -621,10 +977,8 @@ export default class ReleaseMonitorExtension extends Extension {
                 if (termSuccess) {
                     // Wait for kill process to complete and check result
                     GLib.spawn_close_pid(termPid);
-                    // Wait a bit for graceful shutdown (500ms)
-                    GLib.usleep(500_000);
-                    
-                    // Check if process still exists
+                    // Do not GLib.usleep() here — it freezes gnome-shell's main loop.
+                    // Check if process still exists; fall through to SIGKILL if needed.
                     if (!procFile.query_exists(null)) {
                         Logger.debug(`${processName} ${pid} terminated gracefully with SIGTERM`);
                         return true;
@@ -647,10 +1001,7 @@ export default class ReleaseMonitorExtension extends Extension {
                 
                 if (killSuccess) {
                     GLib.spawn_close_pid(killPid);
-                    // Brief wait to ensure kill completes
-                    GLib.usleep(100_000);
-                    
-                    // Verify process was actually killed
+                    // Verify process was actually killed (no usleep — avoid shell jank)
                     if (!procFile.query_exists(null)) {
                         Logger.debug(`Killed ${processName} ${pid} with SIGKILL`);
                         return true;
@@ -673,6 +1024,30 @@ export default class ReleaseMonitorExtension extends Extension {
     }
 
     disable() {
+        // Invalidate in-flight callbacks before they can clear the next
+        // enable session's process handles or start renew while disabled.
+        this._sessionGen = (this._sessionGen || 0) + 1;
+
+        // Cancel in-flight RHEL cert helper
+        if (this._rhelRenewProc) {
+            try {
+                this._rhelRenewProc.force_exit();
+            } catch (e) {
+                Logger.debug(`Could not cancel RHEL renew helper: ${e.message}`);
+            }
+            this._rhelRenewProc = null;
+        }
+        this._rhelRenewInProgress = false;
+        if (this._rhelFetchProc) {
+            try {
+                this._rhelFetchProc.force_exit();
+            } catch (e) {
+                Logger.debug(`Could not cancel RHEL CDN fetch helper: ${e.message}`);
+            }
+            this._rhelFetchProc = null;
+        }
+        this._checkInProgress = false;
+
         // Remove signal monitor
         if (this._signalMonitor) {
             this._signalMonitor.cancel();
@@ -823,18 +1198,87 @@ export default class ReleaseMonitorExtension extends Extension {
         this.configManager = null;
         this.githubAPI = null;
         this.releaseMonitoringAPI = null;
+        this.redhatCdnAPI = null;
+        this.rockyGitAPI = null;
         this.settings = null;
     }
 
     async checkForUpdates() {
+        if (this._checkInProgress) {
+            Logger.debug('checkForUpdates: already running, skip');
+            return;
+        }
+        const sessionGen = this._sessionGen;
+        this._checkInProgress = true;
+        try {
+            await this._checkForUpdatesWork();
+        } finally {
+            if (sessionGen === this._sessionGen) {
+                this._checkInProgress = false;
+            }
+        }
+    }
+
+    async _checkForUpdatesWork() {
+        const sessionGen = this._sessionGen;
         // Reload config to get latest projects (in case they were added via prefs.js)
         this.configManager.load();
         const projects = this.configManager.getProjects();
         Logger.debug(`checkForUpdates: Checking ${projects.length} projects`);
         let hasNewReleases = false;
+
+        // File/expiry check only — do not download CDN metadata in gnome-shell.
+        const hasRhel = projects.some(p => p.source === 'rhel-cdn');
+        if (hasRhel && this.redhatCdnAPI) {
+            try {
+                this.redhatCdnAPI.setCertificatePaths(
+                    this._getRhelCdnSetting('rhel-cdn-cert-path'),
+                    this._getRhelCdnSetting('rhel-cdn-key-path'),
+                    this._getRhelCdnSetting('rhel-cdn-ca-path')
+                );
+                const health = await this.redhatCdnAPI.getCertHealth({liveProbe: false, major: '9'});
+                if (this._sessionGen !== sessionGen) {
+                    return;
+                }
+                if (health.status === 'missing') {
+                    const cdnStatus = this._getRhelCdnSetting('rhel-cdn-status');
+                    if (cdnStatus === 'connected' || cdnStatus === 'error') {
+                        Logger.info(`RHEL CDN certs missing for a connected account: ${health.message}`);
+                        await this._maybeRenewRhelEntitlement(health.message);
+                        if (this._sessionGen !== sessionGen) {
+                            return;
+                        }
+                        this.redhatCdnAPI.setCertificatePaths(
+                            this._getRhelCdnSetting('rhel-cdn-cert-path'),
+                            this._getRhelCdnSetting('rhel-cdn-key-path'),
+                            this._getRhelCdnSetting('rhel-cdn-ca-path')
+                        );
+                    } else {
+                        Logger.debug('RHEL entitlement certs not configured; Hydra kernel fetch does not need them');
+                    }
+                } else if (!health.ok || health.status === 'expiring') {
+                    Logger.info(`RHEL CDN health: ${health.status} — ${health.message}`);
+                    if (!health.ok) {
+                        await this._maybeRenewRhelEntitlement(health.message);
+                        this.redhatCdnAPI.setCertificatePaths(
+                            this._getRhelCdnSetting('rhel-cdn-cert-path'),
+                            this._getRhelCdnSetting('rhel-cdn-key-path'),
+                            this._getRhelCdnSetting('rhel-cdn-ca-path')
+                        );
+                    } else if (health.status === 'expiring') {
+                        await this._maybeRenewRhelEntitlement('certificate expiring soon');
+                    }
+                }
+            } catch (e) {
+                Logger.warn(`RHEL CDN health check failed: ${e.message}`);
+            }
+        }
         
         // Run sequentially to avoid ConfigManager save/load races wiping updates
         for (const project of projects) {
+            if (this._sessionGen !== sessionGen) {
+                return;
+            }
             await (async () => {
             try {
                 const source = project.source || 'github'; // Default to github for backward compatibility
@@ -859,7 +1303,16 @@ export default class ReleaseMonitorExtension extends Extension {
                         this._getRhelCdnSetting('rhel-cdn-key-path'),
                         this._getRhelCdnSetting('rhel-cdn-ca-path')
                     );
-                    release = await this.redhatCdnAPI.getLatestKernel(major, arch);
+                    release = await this._spawnRhelCdnFetch(major, arch);
+                    if (release && release.cdn_auth_error) {
+                        Logger.warn(`RHEL CDN auth failed, keeping Hydra result: ${release.cdn_auth_error}`);
+                        await this._maybeRenewRhelEntitlement(release.cdn_auth_error);
+                    }
+                } else if (source === 'rocky-git') {
+                    const branch = project.branch || project.repo;
+                    projectIdentifier = `rocky/${branch}`;
+                    Logger.debug(`checkForUpdates: Checking Rocky staging kernel branch ${branch}`);
+                    release = await this.rockyGitAPI.getBranchTip(branch);
                 } else {
                     // GitHub
                     projectIdentifier = `${project.owner}/${project.repo}`;
@@ -880,6 +1333,16 @@ export default class ReleaseMonitorExtension extends Extension {
                         if (!project.lastRelease) {
                             Logger.info(`checkForUpdates: No previous release for ${projectIdentifier}, storing baseline (no notification)`);
                             return false;
+                        }
+
+                        // Rocky import tips can keep the same NEVRA and timestamp
+                        // while moving to a new commit. That is still a new build.
+                        if (source === 'rocky-git'
+                            && release.commit_id
+                            && project.lastRelease.commit_id
+                            && release.commit_id !== project.lastRelease.commit_id) {
+                            Logger.info(`checkForUpdates: Rocky commit changed from ${project.lastRelease.commit_id} to ${release.commit_id} for ${projectIdentifier}`);
+                            return true;
                         }
                         
                         // Get published dates for comparison (most reliable indicator)
@@ -907,8 +1370,8 @@ export default class ReleaseMonitorExtension extends Extension {
                             // If dates are equal, don't mark as new (might be a re-tag or version filter matching older release)
                             // Exception: RHEL CDN/Security Data versions can change with identical published timestamps
                             if (releaseDate && lastReleaseDate && releaseDate.getTime() === lastReleaseDate.getTime()) {
-                                if (source === 'rhel-cdn') {
-                                    Logger.info(`checkForUpdates: RHEL kernel version changed from ${lastReleaseVersion} to ${releaseVersion} for ${projectIdentifier} (equal dates)`);
+                                if (source === 'rhel-cdn' || source === 'rocky-git') {
+                                    Logger.info(`checkForUpdates: Version changed from ${lastReleaseVersion} to ${releaseVersion} for ${projectIdentifier} (equal dates)`);
                                     return true;
                                 }
                                 Logger.info(`checkForUpdates: Version changed from ${lastReleaseVersion} to ${releaseVersion} for ${projectIdentifier}, but dates are equal - not marking as new`);
@@ -920,8 +1383,8 @@ export default class ReleaseMonitorExtension extends Extension {
                                 Logger.info(`checkForUpdates: Version changed from ${lastReleaseVersion} to ${releaseVersion} for ${projectIdentifier} (no date available, using version comparison)`);
                                 return true;
                             }
-                            if (source === 'rhel-cdn') {
-                                Logger.info(`checkForUpdates: RHEL kernel version changed from ${lastReleaseVersion} to ${releaseVersion} for ${projectIdentifier}`);
+                            if (source === 'rhel-cdn' || source === 'rocky-git') {
+                                Logger.info(`checkForUpdates: Version changed from ${lastReleaseVersion} to ${releaseVersion} for ${projectIdentifier}`);
                                 return true;
                             }
                             // If we have a newer date (or dates are unavailable), version change indicates new release
@@ -962,6 +1425,16 @@ export default class ReleaseMonitorExtension extends Extension {
                                 null,
                                 isNewRelease
                             );
+                        } else if (source === 'rocky-git') {
+                            this.configManager.updateProjectRelease(
+                                project.branch,
+                                null,
+                                release,
+                                source,
+                                `rocky/${project.branch}`,
+                                null,
+                                isNewRelease
+                            );
                         } else {
                             this.configManager.updateProjectRelease(
                                 project.owner,
@@ -983,6 +1456,9 @@ export default class ReleaseMonitorExtension extends Extension {
                                 }
                                 if (source === 'rhel-cdn') {
                                     return p.source === 'rhel-cdn' && String(p.major) === String(project.major);
+                                }
+                                if (source === 'rocky-git') {
+                                    return p.source === 'rocky-git' && String(p.branch) === String(project.branch);
                                 }
                                 return (p.source === 'github' || !p.source) && p.owner === project.owner && p.repo === project.repo;
                             }
@@ -1007,7 +1483,11 @@ export default class ReleaseMonitorExtension extends Extension {
                         // Show notification
                         const displayName = source === 'release-monitoring' 
                             ? projectIdentifier 
-                            : (source === 'rhel-cdn' ? `RHEL ${project.major} kernel` : projectIdentifier);
+                            : (source === 'rhel-cdn'
+                                ? `RHEL ${project.major} kernel`
+                                : (source === 'rocky-git'
+                                    ? `Rocky ${project.branch} kernel`
+                                    : projectIdentifier));
                         try {
                             this.showNotification(
                                 `New release: ${displayName}`,
@@ -1019,15 +1499,6 @@ export default class ReleaseMonitorExtension extends Extension {
                         }
                     }
                     
-                    // Rebuild menu to show updated release info
-                    // Use GLib.idle_add to ensure menu rebuild happens after config save
-                    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-                        if (this.indicator) {
-                            Logger.info(`checkForUpdates: Rebuilding menu after release update`);
-                            this.indicator._buildMenu();
-                        }
-                        return false; // Don't repeat
-                    });
                 } else {
                     Logger.info(`checkForUpdates: No releases found for ${projectIdentifier}`);
                 }
@@ -1036,15 +1507,47 @@ export default class ReleaseMonitorExtension extends Extension {
                     ? (project.projectName || project.owner || 'unknown')
                     : (project.source === 'rhel-cdn'
                         ? `rhel-${project.major}/kernel`
-                        : `${project.owner}/${project.repo}`);
+                        : (project.source === 'rocky-git'
+                            ? `rocky/${project.branch}`
+                            : `${project.owner}/${project.repo}`));
                 Logger.error(`Error checking ${projectIdentifier}: ${e.message}`, e);
+
+                // Persist failure so the report window can show stale/error state
+                try {
+                    const source = project.source || 'github';
+                    if (source === 'rhel-cdn') {
+                        this.configManager.updateProjectError(
+                            project.major, null, e.message, source, `rhel-${project.major}/kernel`, null
+                        );
+                    } else if (source === 'rocky-git') {
+                        this.configManager.updateProjectError(
+                            project.branch, null, e.message, source, `rocky/${project.branch}`, null
+                        );
+                    } else if (source === 'release-monitoring') {
+                        this.configManager.updateProjectError(
+                            null, null, e.message, source, project.projectName || project.owner, project.versionFilter || null
+                        );
+                    } else {
+                        this.configManager.updateProjectError(
+                            project.owner, project.repo, e.message, source, null, project.versionFilter || null
+                        );
+                    }
+                } catch (persistErr) {
+                    Logger.warn(`Could not persist lastError: ${persistErr.message}`);
+                }
             }
             })();
         }
         
-        // Update indicator icon
+        // Update indicator icon and rebuild menu once after all projects
         if (this.indicator) {
             this.indicator.updateIcon(hasNewReleases);
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                if (this.indicator) {
+                    this.indicator._buildMenu();
+                }
+                return false;
+            });
         }
     }
 

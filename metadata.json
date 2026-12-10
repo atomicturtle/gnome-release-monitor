@@ -1,10 +1,17 @@
 {
   "uuid": "release-monitor@atomicrocketturtle.com",
   "name": "Release Monitor",
-  "description": "Monitor GitHub, release-monitoring.org, and RHEL kernel packages for new releases and get notified",
-  "version": "1.2.1",
-  "shell-version": ["45", "46", "47", "48", "49"],
+  "description": "Monitor GitHub, release-monitoring.org, RHEL kernel CDN and errata, and Rocky staging kernel git branches for new releases",
+  "version": "2.0.0",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
   "url": "https://github.com/atomicturtle/gnome-release-monitor",
   "settings-schema": "org.gnome.shell.extensions.release-monitor"
 }
-

@@ -1,19 +1,18 @@
 #!/usr/bin/env gjs
 
-imports.gi.versions.Gtk = '4.0';
-imports.gi.versions.Adw = '1';
-import Gtk from 'gi://Gtk';
+import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import Adw from 'gi://Adw';
+import Adw from 'gi://Adw?version=1';
+import * as RhelCredentials from './rhelCredentials.js';
 
 Adw.init();
 
 // Read settings from command line arguments
-// Expected: settings-window.js <extension-path> <version> <current-interval> <current-position> [api-token] [cert] [key] [ca]
+// Expected: settings-window.js <extension-path> <version> <interval> <position> [api-token] [cert] [key] [ca] [auto-renew] [cdn-status]
 const args = ARGV;
 if (args.length < 2) {
-    console.error('Usage: settings-window.js <extension-path> <version> [current-interval] [current-position] [api-token] [cert-path] [key-path] [ca-path]');
+    console.error('Usage: settings-window.js <extension-path> <version> [current-interval] [current-position] [api-token] [cert-path] [key-path] [ca-path] [auto-renew] [cdn-status]');
     imports.system.exit(1);
 }
 
@@ -25,6 +24,8 @@ const currentApiToken = args.length > 4 ? args[4] : '';
 const currentCertPath = args.length > 5 ? args[5] : '';
 const currentKeyPath = args.length > 6 ? args[6] : '';
 const currentCaPath = args.length > 7 ? args[7] : '';
+const currentAutoRenew = args.length > 8 ? (args[8] === '1' || args[8] === 'true') : true;
+const currentCdnStatus = args.length > 9 ? args[9] : '';
 
 // Create application for theme support
 const app = new Adw.Application({
@@ -51,7 +52,7 @@ app.connect('startup', () => {
         application: app
     });
     window.set_title(`Release Monitor - Settings (v${version})`);
-    window.set_default_size(500, 620);
+    window.set_default_size(520, 780);
     window.set_resizable(true);
     window.set_deletable(true);
     window.set_modal(false);
@@ -223,46 +224,259 @@ app.connect('startup', () => {
     
     mainBox.append(apiTokenBox);
 
-    // RHEL CDN certificate paths
+    // RHEL CDN entitlement (in-app managed)
     const rhelCertBox = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 10
     });
 
     const rhelCertLabel = new Gtk.Label({
-        label: '<b>RHEL CDN Entitlement Certificates</b>',
+        label: '<b>RHEL CDN Entitlement</b>',
         use_markup: true,
         halign: Gtk.Align.START
     });
     rhelCertBox.append(rhelCertLabel);
 
     const rhelCertDesc = new Gtk.Label({
-        label: 'Client certificate, key, and CA (redhat-uep.pem) for CDN access. Leave blank to auto-detect under ~/.config/release-monitor/certs/. Required for RHEL kernel monitors — use scripts/export-rhel-cdn-certs.sh. There is no RHSA fallback.',
+        label: 'Connect with your Red Hat account to monitor RHEL kernels via CDN. Credentials are stored in GNOME Keyring (never in settings files). Requires Podman. Without a connection, kernel checks use public Hydra errata.',
         halign: Gtk.Align.START,
         wrap: true
     });
     rhelCertBox.append(rhelCertDesc);
 
+    const certsDir = GLib.build_filenamev([GLib.get_user_config_dir(), 'release-monitor', 'certs']);
+    const hasLocalCerts = (() => {
+        try {
+            const dir = Gio.File.new_for_path(certsDir);
+            if (!dir.query_exists(null)) {
+                return false;
+            }
+            const enumerator = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            let info;
+            let hasKey = false;
+            while ((info = enumerator.next_file(null)) !== null) {
+                if (info.get_name().endsWith('-key.pem')) {
+                    hasKey = true;
+                    break;
+                }
+            }
+            enumerator.close(null);
+            return hasKey;
+        } catch (e) {
+            return false;
+        }
+    })();
+    const podmanOk = RhelCredentials.podmanAvailable();
+
+    let initialStatus = currentCdnStatus || '';
+    if (!podmanOk) {
+        initialStatus = 'Podman not found — install podman to connect (e.g. dnf install podman)';
+    } else if (hasLocalCerts) {
+        initialStatus = initialStatus || 'Certificates present';
+    } else {
+        initialStatus = initialStatus || 'Needs setup — enter Red Hat credentials and click Connect';
+    }
+
+    const rhelStatusLabel = new Gtk.Label({
+        label: initialStatus,
+        halign: Gtk.Align.START,
+        wrap: true,
+        selectable: true
+    });
+    rhelCertBox.append(rhelStatusLabel);
+
+    const setRhelStatus = (text) => {
+        rhelStatusLabel.set_label(text || '');
+    };
+
+    const rhUserEntry = new Gtk.Entry({
+        placeholder_text: 'Red Hat username',
+        text: ''
+    });
+    RhelCredentials.lookupAsync().then((creds) => {
+        if (!creds) {
+            return;
+        }
+        if (!rhUserEntry.get_text()) {
+            rhUserEntry.set_text(creds.username);
+        }
+        if (hasLocalCerts) {
+            setRhelStatus(currentCdnStatus || `Connected as ${creds.username}`);
+        } else {
+            setRhelStatus(`Credentials saved for ${creds.username}, but certificates are missing — click Connect / Renew`);
+        }
+    });
+    rhelCertBox.append(rhUserEntry);
+
+    const rhPassEntry = new Gtk.Entry({
+        placeholder_text: 'Red Hat password',
+        visibility: false,
+        text: ''
+    });
+    rhelCertBox.append(rhPassEntry);
+
+    const autoRenewCheck = new Gtk.CheckButton({
+        label: 'Automatically renew CDN certificates when they fail or expire',
+        active: currentAutoRenew
+    });
+    rhelCertBox.append(autoRenewCheck);
+
+    let helperProc = null;
+    const setBusy = (busy) => {
+        connectButton.set_sensitive(!busy);
+        disconnectButton.set_sensitive(!busy);
+        saveButton.set_sensitive(!busy);
+        cancelButton.set_sensitive(!busy);
+    };
+
+    const writeSignal = (name, contents = '') => {
+        const configDir = GLib.get_user_config_dir();
+        const signalDir = GLib.build_filenamev([configDir, 'release-monitor', 'signals']);
+        const signalDirFile = Gio.File.new_for_path(signalDir);
+        if (!signalDirFile.query_exists(null)) {
+            signalDirFile.make_directory_with_parents(null);
+        }
+        const file = Gio.File.new_for_path(GLib.build_filenamev([signalDir, name]));
+        const encoder = new TextEncoder();
+        file.replace_contents(encoder.encode(contents), null, false, Gio.FileCreateFlags.NONE, null);
+    };
+
+    const runHelper = (mode, username, password) => {
+        return new Promise((resolve) => {
+            const helperPath = GLib.build_filenamev([extensionPath, 'rhelCertHelper.js']);
+            if (!Gio.File.new_for_path(helperPath).query_exists(null)) {
+                resolve({ok: false, message: `Helper not found: ${helperPath}`});
+                return;
+            }
+            if (!RhelCredentials.podmanAvailable()) {
+                resolve({
+                    ok: false,
+                    message: 'Podman not found. Install it first (e.g. dnf install podman / apt install podman).',
+                });
+                return;
+            }
+
+            const launcher = new Gio.SubprocessLauncher({
+                flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+            });
+            if (username) {
+                launcher.setenv('RH_USER', username, true);
+            }
+            if (password) {
+                launcher.setenv('RH_PASSWORD', password, true);
+            }
+            launcher.setenv('UNREGISTER_AFTER', '0', true);
+
+            try {
+                helperProc = launcher.spawnv(['gjs', '-m', helperPath, extensionPath, mode]);
+            } catch (e) {
+                resolve({ok: false, message: e.message});
+                return;
+            }
+
+            helperProc.communicate_utf8_async(null, null, (proc, result) => {
+                try {
+                    const [, stdout, stderr] = proc.communicate_utf8_finish(result);
+                    const ok = proc.get_successful();
+                    const msg = ((stderr || '') + '\n' + (stdout || '')).trim();
+                    helperProc = null;
+                    resolve({ok, message: msg.split('\n').filter(Boolean).pop() || (ok ? 'OK' : 'Failed')});
+                } catch (e) {
+                    helperProc = null;
+                    resolve({ok: false, message: e.message});
+                }
+            });
+        });
+    };
+
+    const connectButton = new Gtk.Button({
+        label: 'Connect / Renew',
+        css_classes: ['suggested-action']
+    });
+    connectButton.connect('clicked', async () => {
+        const username = rhUserEntry.get_text().trim();
+        let password = rhPassEntry.get_text();
+        if (!username) {
+            setRhelStatus('Enter your Red Hat username.');
+            return;
+        }
+        // Prefer typed password; fall back to Keyring for renew without retyping
+        if (!password) {
+            const stored = await RhelCredentials.lookupAsync();
+            if (stored && stored.username === username) {
+                password = stored.password;
+            }
+        }
+        if (!password) {
+            setRhelStatus('Enter your Red Hat password (or save credentials first).');
+            return;
+        }
+
+        setBusy(true);
+        setRhelStatus('Connecting… this may take a minute (Podman pull / RHSM register).');
+        const result = await runHelper('setup', username, password);
+        if (result.ok) {
+            await RhelCredentials.storeAsync(username, password);
+            rhPassEntry.set_text('');
+            setRhelStatus(`Connected as ${username}`);
+            writeSignal('certs-updated', '');
+            writeSignal('reload', '');
+        } else {
+            setRhelStatus(`Connect failed: ${result.message}`);
+        }
+        setBusy(false);
+    });
+    rhelCertBox.append(connectButton);
+
+    const disconnectButton = new Gtk.Button({
+        label: 'Disconnect / Forget'
+    });
+    disconnectButton.connect('clicked', async () => {
+        setBusy(true);
+        setRhelStatus('Disconnecting…');
+        const result = await runHelper('disconnect', null, null);
+        await RhelCredentials.clearAsync();
+        rhPassEntry.set_text('');
+        if (result.ok) {
+            setRhelStatus('Disconnected. Certificates and Keyring credentials removed.');
+            writeSignal('certs-updated', '');
+        } else {
+            setRhelStatus(`Disconnect finished with issues: ${result.message}`);
+            writeSignal('certs-updated', '');
+        }
+        setBusy(false);
+    });
+    rhelCertBox.append(disconnectButton);
+
+    // Advanced: manual path overrides
+    const advancedExpander = new Gtk.Expander({
+        label: 'Advanced: manual certificate paths'
+    });
+    const advancedBox = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 8,
+        margin_top: 8
+    });
     const certEntry = new Gtk.Entry({
         placeholder_text: 'Entitlement cert .pem path (optional)',
         text: currentCertPath || ''
     });
-    rhelCertBox.append(certEntry);
-
+    advancedBox.append(certEntry);
     const keyEntry = new Gtk.Entry({
         placeholder_text: 'Entitlement key -key.pem path (optional)',
         text: currentKeyPath || ''
     });
-    rhelCertBox.append(keyEntry);
-
+    advancedBox.append(keyEntry);
     const caEntry = new Gtk.Entry({
         placeholder_text: 'redhat-uep.pem path (optional)',
         text: currentCaPath || ''
     });
-    rhelCertBox.append(caEntry);
+    advancedBox.append(caEntry);
+    advancedExpander.set_child(advancedBox);
+    rhelCertBox.append(advancedExpander);
 
     mainBox.append(rhelCertBox);
-    
+
     // Buttons
     const buttonBox = new Gtk.Box({
         orientation: Gtk.Orientation.HORIZONTAL,
@@ -270,20 +484,27 @@ app.connect('startup', () => {
         halign: Gtk.Align.END,
         margin_top: 20
     });
-    
+
     const cancelButton = new Gtk.Button({
         label: 'Cancel'
     });
     cancelButton.connect('clicked', () => {
+        if (helperProc) {
+            try {
+                helperProc.force_exit();
+            } catch (e) {
+                // ignore
+            }
+        }
         app.quit();
     });
     buttonBox.append(cancelButton);
-    
+
     const saveButton = new Gtk.Button({
         label: 'Save',
         css_classes: ['suggested-action']
     });
-    saveButton.connect('clicked', () => {
+    saveButton.connect('clicked', async () => {
         const newPosition = iconPositionCombo.get_active_id();
         const newMinutes = refreshIntervalSpin.get_value_as_int();
         const newInterval = newMinutes * 60;
@@ -291,38 +512,40 @@ app.connect('startup', () => {
         const newCertPath = certEntry.get_text().trim() || '';
         const newKeyPath = keyEntry.get_text().trim() || '';
         const newCaPath = caEntry.get_text().trim() || '';
-        
-        console.log(`Saving settings: position=${newPosition}, interval=${newInterval} seconds, apiToken=${newApiToken ? '***' : '(empty)'}`);
-        
-        // Write settings to signal file for main extension to read
+        const newAutoRenew = autoRenewCheck.get_active();
+
+        // Optionally store credentials if both fields filled on Save
+        const username = rhUserEntry.get_text().trim();
+        const password = rhPassEntry.get_text();
+        if (username && password) {
+            await RhelCredentials.storeAsync(username, password);
+            rhPassEntry.set_text('');
+        }
+
         const settingsData = {
             iconPosition: newPosition,
             refreshInterval: newInterval,
             apiToken: newApiToken,
             rhelCdnCertPath: newCertPath,
             rhelCdnKeyPath: newKeyPath,
-            rhelCdnCaPath: newCaPath
+            rhelCdnCaPath: newCaPath,
+            rhelCdnAutoRenew: newAutoRenew,
+            rhelCdnStatus: rhelStatusLabel.get_label() || ''
         };
-        
-        // Use signals directory in user config
+
         const configDir = GLib.get_user_config_dir();
         const signalDir = GLib.build_filenamev([configDir, 'release-monitor', 'signals']);
         const signalDirFile = Gio.File.new_for_path(signalDir);
         if (!signalDirFile.query_exists(null)) {
             signalDirFile.make_directory_with_parents(null);
         }
-        
+
         try {
-            // Write settings data file
             const settingsFile = Gio.File.new_for_path(GLib.build_filenamev([signalDir, 'settings-update.json']));
             const encoder = new TextEncoder();
-            const data = encoder.encode(JSON.stringify(settingsData));
-            settingsFile.replace_contents(data, null, false, Gio.FileCreateFlags.NONE, null);
-            
-            // Create signal file
+            settingsFile.replace_contents(encoder.encode(JSON.stringify(settingsData)), null, false, Gio.FileCreateFlags.NONE, null);
             const signalFile = Gio.File.new_for_path(GLib.build_filenamev([signalDir, 'update-settings']));
             signalFile.replace_contents('', null, false, Gio.FileCreateFlags.NONE, null);
-            
             console.log('Settings saved to signal file');
             app.quit();
         } catch (e) {
@@ -330,7 +553,7 @@ app.connect('startup', () => {
         }
     });
     buttonBox.append(saveButton);
-    
+
     mainBox.append(buttonBox);
     
     // For Adw.ApplicationWindow, we add header bar to content, not use set_titlebar()

@@ -1,11 +1,14 @@
 # Release Monitor
 
-A GNOME Shell extension that monitors GitHub projects, release-monitoring.org, and RHEL kernels for new releases and notifies you when they become available.
+A GNOME Shell extension that monitors GitHub projects, release-monitoring.org, RHEL kernel errata, and Rocky staging kernel git branches for new releases and notifies you when they become available.
+
+Supports GNOME Shell 45–51 (Fedora 44 / GNOME 50 and Fedora 45 / GNOME 51 included).
 
 ## Features
 
 - Monitor multiple GitHub repositories and release-monitoring.org projects for new releases
-- Monitor RHEL 8/9/10 `kernel` packages via Red Hat CDN (entitlement certificates required)
+- Monitor RHEL 8/9/10 `kernel` packages via `cdn.redhat.com` (when entitled) with Hydra errata overlay — “RHEL shipped” signal
+- Monitor Rocky `staging/rpms/kernel` branches (`r8`/`r9`/`r10` and `*-security`) — “ready to run `build-kernel.sh`” signal
 - Get desktop notifications when new releases are detected
 - View all monitored projects and their current releases in a preferences window
 - Easy-to-use interface to add and remove projects
@@ -43,7 +46,8 @@ gnome-extensions enable release-monitor@atomicrocketturtle.com
 3. Choose a source:
    - **GitHub** — owner/organization and repository name
    - **release-monitoring.org** — project name
-   - **RHEL Kernel (CDN)** — RHEL major 8, 9, or 10
+   - **RHEL Kernel (CDN / errata)** — RHEL major 8, 9, or 10
+   - **Rocky Kernel (staging git)** — branch `r8`/`r9`/`r10` or `r8-security`/`r9-security`/`r10-security`
 
 4. The extension will automatically check for new releases every 30 minutes and notify you when a new release is detected.
 
@@ -51,29 +55,60 @@ gnome-extensions enable release-monitor@atomicrocketturtle.com
 
 6. To remove a project, click the "Remove" button next to it in the preferences window.
 
+## Kernel dual-signal workflow (Rocky SB builders)
+
+| Signal | Source | Meaning | Next step |
+|--------|--------|---------|-----------|
+| RHEL kernel | `cdn.redhat.com` BaseOS `primary.xml` (Hydra overlay) | Newest `kernel` NEVRA in the repo | Wait for Rocky staging import |
+| Rocky staging git | `git.rockylinux.org/staging/rpms/kernel` tip | Staging branch updated | `build-kernel.sh rN-current` or `rN-security` |
+
+**Security channels** (`r8-security`, `r9-security`, `r10-security`) are Rocky-owned (separate SB certs / koji tags). Do **not** use RHEL errata for those — watch the Rocky git branches only.
+
 ## RHEL kernel monitoring
 
-Monitors track the newest `kernel` NEVRA for each RHEL major (`8` / `9` / `10`) on x86_64 BaseOS from **cdn.redhat.com**. This is the correct signal when rebuilding Rocky kernels from shipping RHEL.
+Monitors track the newest `kernel` NEVRA for each RHEL major (`8` / `9` / `10`) on x86_64.
 
-CDN access requires entitlement client certificates. There is **no RHSA/Security Data fallback** — that path misses bugfix-only (RHBA) kernels.
+**CDN first** (when Connect / Renew PEMs are present): stream-scan BaseOS `primary.xml.gz` from `cdn.redhat.com`. That is what is actually installable and stays current when Hydra search lags. `repomd.xml` is checked every cycle; the large primary file is only re-downloaded when its href changes.
 
-### Export certs with Podman (recommended)
+**Hydra overlay / fallback**: public KCS search (`https://access.redhat.com/hydra/rest/search/kcs`, RHSA/RHBA/RHEA). Used for the advisory URL and publication date when it has the same NEVRA, and as the only source when there is no entitlement. Hydra index lag is why CDN is preferred for the version.
 
-1. Activate a [Red Hat Developer Subscription](https://developers.redhat.com/) (or other subscription with BaseOS content) for your account.
-2. Run:
+Among matching `.el{major}` packages, the highest EVR wins — EUS streams such as `el9_4` stay below current-stream `el9_8` on kernel numbering.
+
+Failed RHEL checks are shown in the report window (error text + last-checked date) instead of silently keeping stale data.
+
+Settings **RHEL CDN Entitlement** (Connect / Renew) is what makes CDN NEVRA checks work. Without PEMs, monitors still run on Hydra alone.
+
+### CDN entitlement (Connect / Renew)
+
+Needed for up-to-date kernel NEVRAs. Hydra-only mode still works without it, but can lag the repo by days.
+
+1. Install **Podman** if needed (`dnf install podman` / `apt install podman`).
+2. Activate a [Red Hat Developer Subscription](https://developers.redhat.com/) (or other subscription with BaseOS content).
+3. Open **Release Monitor → Settings**.
+4. Under **RHEL CDN Entitlement**, enter your Red Hat username and password.
+5. Click **Connect / Renew**.
+
+The app stores credentials in **GNOME Keyring** (never in GSettings or `projects.json`), registers a durable Podman UBI9 consumer (`release-monitor-rhsm`), and installs PEMs under `~/.config/release-monitor/certs/`.
+
+- **Automatically renew** (default on): when stored certs are missing or near expiry, the extension tries `refresh` then `renew` using Keyring credentials.
+- **Disconnect / Forget**: unregisters the consumer, removes the container, deletes local PEMs, and clears Keyring credentials.
+
+Do **not** use `UNREGISTER_AFTER=1` unless you only need a one-shot export. Unregistering deletes the Candlepin consumer; leftover PEMs then get HTTP 403 from `cdn.redhat.com` until you Connect / Renew again.
+
+### Advanced: CLI export / manual paths
 
 ```bash
 cd ~/src/gnome-release-monitor
-./scripts/export-rhel-cdn-certs.sh
+./scripts/export-rhel-cdn-certs.sh setup     # register + copy PEMs (keeps consumer)
+./scripts/export-rhel-cdn-certs.sh refresh   # refresh PEMs without password
+./scripts/export-rhel-cdn-certs.sh disconnect
+# Legacy one-shot unregister after export:
+UNREGISTER_AFTER=1 ./scripts/export-rhel-cdn-certs.sh setup
 ```
 
-The script prompts for username/password (or reads `RH_USER` / `RH_PASSWORD` for that run only), registers a temporary UBI9 container, copies PEMs to `~/.config/release-monitor/certs/`, then unregisters and removes the container.
+Or set explicit PEM paths under **Settings → Advanced: manual certificate paths**.
 
 **Never commit credentials.** Do not store the password in the repo, GSettings, or `projects.json`. If a password was pasted into chat or a ticket, rotate it.
-
-Refresh when CDN checks start failing (TLS/401): re-run the same script.
-
-Optional: `KEEP_REGISTERED=1` leaves the Podman container registered for debugging. `DEST_DIR=...` / `IMAGE=...` override defaults.
 
 ### Certificate layout
 
@@ -84,17 +119,20 @@ Optional: `KEEP_REGISTERED=1` leaves the Podman container registered for debuggi
   redhat-uep.pem
 ```
 
-Or set explicit paths in **Settings** (`rhel-cdn-cert-path`, `rhel-cdn-key-path`, `rhel-cdn-ca-path`).
+## Rocky staging kernel monitoring
 
-CDN BaseOS URLs used:
+Monitors the tip commit on [staging/rpms/kernel](https://git.rockylinux.org/staging/rpms/kernel) via the public GitLab API:
 
-- `https://cdn.redhat.com/content/dist/rhel8/8/x86_64/baseos/os/`
-- `https://cdn.redhat.com/content/dist/rhel9/9/x86_64/baseos/os/`
-- `https://cdn.redhat.com/content/dist/rhel10/10/x86_64/baseos/os/`
+| Branch | Typical `build-kernel.sh` target |
+|--------|----------------------------------|
+| `r8` / `r9` / `r10` | `r8-current` / `r9-current` / `r10-current` |
+| `r8-security` / `r9-security` / `r10-security` | same name |
+
+When the tip commit title contains `import kernel-…`, the monitor shows the parsed NEVRA; otherwise it shows the short commit SHA and subject.
 
 ### Why CentOS Stream is not monitored
 
-CentOS Stream is a continuous preview of the *next* RHEL minor release. Stream kernel NEVRAs often diverge from the shipping RHEL z-stream, and Important/Critical security fixes frequently ship to RHEL first. For Rocky rebuilds of shipping RHEL kernels, RHEL CDN is the accurate signal.
+CentOS Stream is a continuous preview of the *next* RHEL minor release. Stream kernel NEVRAs often diverge from the shipping RHEL z-stream, and Important/Critical security fixes frequently ship to RHEL first. For Rocky rebuilds of shipping RHEL kernels, RHEL Hydra errata + Rocky staging git are the accurate signals.
 
 ## Configuration
 
@@ -121,18 +159,34 @@ Example RHEL kernel entry:
 }
 ```
 
+Example Rocky staging entry:
+
+```json
+{
+  "source": "rocky-git",
+  "branch": "r9-security",
+  "owner": "rocky",
+  "repo": "r9-security",
+  "projectName": "rocky/r9-security",
+  "lastRelease": null,
+  "lastChecked": null
+}
+```
+
 ### Known Limitations
 
 - **release-monitoring.org "Retrieved on" date**: The "Retrieved on (UTC)" date shown on the release-monitoring.org web interface is not exposed via their API v2. The extension uses the project's `updated_on` timestamp (when the project was last checked) as a fallback, which may not match the exact date when a specific version was first detected.
-- **EUS/AUS/SAP content paths** are not monitored in this version (main `rhelN/N` BaseOS only).
-- **Entitlement PEMs expire / rotate**; re-run `scripts/export-rhel-cdn-certs.sh` when CDN access fails.
+- **EUS/AUS/SAP content paths** are not selected as the “latest” kernel; rpmvercmp of the main `kernel` NEVRA keeps current-stream (e.g. `el9_8`) above EUS (`el9_4`).
+- **RHEL “Published Date”** in the report is the Hydra errata date when Hydra has that NEVRA; otherwise it is the RPM `file` time from CDN `primary.xml`.
+- **Podman** must be installed by the user for Connect / auto-renew; the extension does not install system packages.
+- **Lookaside / koji readiness** is not polled; if staging git moves but sources are not on the Rocky staging CDN yet, `srpmproc fetch` in the builder toolkit will fail until they appear.
 
 ## Requirements
 
 - GNOME Shell 45 or later
 - Internet connection for checking releases
-- Red Hat entitlement certificates for RHEL kernel monitors (`scripts/export-rhel-cdn-certs.sh` or manual PEMs)
-- Podman (only for the cert export script)
+- RHEL kernel monitors use `cdn.redhat.com` when entitlement PEMs are installed, otherwise public Hydra errata search
+- Optional CDN Connect / Renew still needs Podman, an active Red Hat subscription, and GNOME Keyring
 
 ## Troubleshooting
 
@@ -142,7 +196,9 @@ If the extension doesn't work:
 2. Check for errors: `journalctl -f | grep -i "release-monitor"`
 3. Make sure you have an internet connection
 4. Verify the GitHub repository exists and has releases
-5. For RHEL CDN issues: confirm PEMs exist under `~/.config/release-monitor/certs/`, re-run `./scripts/export-rhel-cdn-certs.sh`, and run `./test-rhel-kernels.js` — expect `method: cdn`
+5. For RHEL kernel issues: run `./test-rhel-kernels.js` (expect `method: cdn` when entitled, else `hydra`). Report rows show `lastError` when both CDN and Hydra fail.
+6. For Rocky staging: run `./test-rocky-kernels.js` — expect `method: rocky-git`
+7. On Wayland, after updating extension JS, prefer logout/login if disable/enable still runs old code
 
 ## Testing
 
@@ -150,13 +206,19 @@ If the extension doesn't work:
 
 ```bash
 cd ~/src/gnome-release-monitor
-./scripts/export-rhel-cdn-certs.sh   # once, or when certs expire
 ./test-rhel-kernels.js               # RHEL 8, 9, and 10
 ./test-rhel-kernels.js 9             # one major
-CERT=/path/cert.pem KEY=/path/key.pem CA=/path/redhat-uep.pem ./test-rhel-kernels.js
 ```
 
-Successful CDN checks print `method: cdn` and the newest BaseOS `kernel` NEVRA.
+Successful checks print `method: cdn` (entitled) or `method: hydra` (no PEMs / CDN failed) and the newest current-stream `kernel` NEVRA.
+
+### Rocky staging kernel fetch (CLI)
+
+```bash
+cd ~/src/gnome-release-monitor
+./test-rocky-kernels.js
+./test-rocky-kernels.js r9 r9-security
+```
 
 ### Notification icon
 

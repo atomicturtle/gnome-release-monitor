@@ -1,12 +1,10 @@
 #!/usr/bin/env gjs
 
-imports.gi.versions.Gtk = '4.0';
-imports.gi.versions.Adw = '1';
-import Gtk from 'gi://Gtk';
-import Gdk from 'gi://Gdk';
+import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import Adw from 'gi://Adw';
+import Adw from 'gi://Adw?version=1';
 
 // Logger wrapper for consistent error logging
 // Since report-window.js is a standalone script, we use a simple Logger
@@ -33,6 +31,29 @@ function debugLog(message) {
     if (DEBUG) {
         console.log(message);
     }
+}
+
+function leftAlignLabel(label) {
+    label.set_halign(Gtk.Align.START);
+    label.set_hexpand(true);
+    label.set_xalign(0);
+    label.set_justify(Gtk.Justification.LEFT);
+    return label;
+}
+
+function leftAlignButton(button, label) {
+    const box = new Gtk.Box({
+        orientation: Gtk.Orientation.HORIZONTAL,
+        hexpand: true,
+        halign: Gtk.Align.FILL
+    });
+    leftAlignLabel(label);
+    box.append(label);
+    button.set_child(box);
+    button.set_has_frame(false);
+    button.set_halign(Gtk.Align.FILL);
+    button.set_hexpand(true);
+    return button;
 }
 
 // Read projects and version from command line arguments
@@ -63,8 +84,25 @@ if (args[0] === 'config') {
 // Read projects from JSON file
 let projects = [];
 
+const ensureProjectsFileParent = () => {
+    try {
+        const dir = projectsFile.get_parent();
+        if (dir && !dir.query_exists(null)) {
+            dir.make_directory_with_parents(null);
+        }
+    } catch (e) {
+        Logger.warn(`Could not create config directory: ${e.message}`);
+    }
+};
+
 const loadProjects = () => {
     try {
+        ensureProjectsFileParent();
+        if (!projectsFile.query_exists(null)) {
+            projects = [];
+            debugLog('Projects file does not exist yet, starting empty');
+            return true;
+        }
         const [success, contents] = projectsFile.load_contents(null);
         if (success) {
             const decoder = new TextDecoder('utf-8');
@@ -75,9 +113,11 @@ const loadProjects = () => {
         }
     } catch (e) {
         Logger.error(`Error reading projects file: ${e.message}`, e);
-        return false;
+        projects = [];
+        return true;
     }
-    return false;
+    projects = [];
+    return true;
 };
 
 const saveProjects = () => {
@@ -94,10 +134,82 @@ const saveProjects = () => {
     }
 };
 
-// Initial load
-if (!loadProjects()) {
-    imports.system.exit(1);
-}
+const projectIdentity = (p) => {
+    const source = p.source || 'github';
+    const filter = (p.versionFilter === null || p.versionFilter === undefined || p.versionFilter === '')
+        ? ''
+        : p.versionFilter;
+    if (source === 'release-monitoring') {
+        return `rm:${p.projectName}:${filter}`;
+    }
+    if (source === 'rhel-cdn') {
+        return `rhel:${p.major}`;
+    }
+    if (source === 'rocky-git') {
+        return `rocky:${p.branch}`;
+    }
+    return `gh:${p.owner}/${p.repo}:${filter}`;
+};
+
+const releaseIdentity = (rel) => {
+    if (!rel) {
+        return '';
+    }
+    return `${rel.commit_id || ''}|${rel.tag_name || rel.version || rel.name || ''}`;
+};
+
+const projectRowId = (p) => {
+    const source = p.source || 'github';
+    if (source === 'release-monitoring') {
+        return p.projectName || p.owner || 'unknown';
+    }
+    if (source === 'rhel-cdn') {
+        return `rhel-${p.major}/kernel`;
+    }
+    if (source === 'rocky-git') {
+        return `rocky/${p.branch}`;
+    }
+    return `${p.owner}/${p.repo}`;
+};
+
+// Same lock file ConfigManager uses, so acknowledging a row cannot clobber
+// a project added while this window was open.
+const withProjectsLock = (fn) => {
+    const lockFile = projectsFile.get_parent().get_child('projects.json.lock');
+    const start = GLib.get_monotonic_time();
+    let acquired = false;
+    while (!acquired) {
+        try {
+            if (!lockFile.query_exists(null)) {
+                const stream = lockFile.create(Gio.FileCreateFlags.NONE, null);
+                stream.close(null);
+                acquired = true;
+                break;
+            }
+        } catch (e) {
+            // Another writer created the lock between the exists check and create.
+        }
+        if (GLib.get_monotonic_time() - start > 2 * 1000 * 1000) {
+            Logger.warn('Could not lock projects.json');
+            return false;
+        }
+        GLib.usleep(50 * 1000);
+    }
+    try {
+        return fn();
+    } finally {
+        try {
+            if (lockFile.query_exists(null)) {
+                lockFile.delete(null);
+            }
+        } catch (e) {
+            Logger.warn(`Could not release projects lock: ${e.message}`);
+        }
+    }
+};
+
+// Initial load — missing/unreadable config is a first-run empty list, not a fatal error
+loadProjects();
 
 const windowHeight = Math.min(700, projects.length * 50 + 200);
 
@@ -251,6 +363,8 @@ app.connect('startup', () => {
                             aName = a.projectName || a.owner || 'unknown';
                         } else if (aSource === 'rhel-cdn') {
                             aName = `rhel-${a.major}/kernel`;
+                        } else if (aSource === 'rocky-git') {
+                            aName = `rocky/${a.branch}`;
                         } else {
                             aName = a.owner + '/' + a.repo;
                         }
@@ -260,6 +374,8 @@ app.connect('startup', () => {
                             bName = b.projectName || b.owner || 'unknown';
                         } else if (bSource === 'rhel-cdn') {
                             bName = `rhel-${b.major}/kernel`;
+                        } else if (bSource === 'rocky-git') {
+                            bName = `rocky/${b.branch}`;
                         } else {
                             bName = b.owner + '/' + b.repo;
                         }
@@ -297,61 +413,46 @@ app.connect('startup', () => {
                     displayName = (project.projectName || project.owner || 'unknown') + ' (release-monitoring.org)';
                 } else if (source === 'rhel-cdn') {
                     const method = project.lastRelease && project.lastRelease.source_method;
-                    if (method === 'cdn') {
-                        displayName = `rhel-${project.major}/kernel (RHEL CDN)`;
-                    } else if (method === 'security-data') {
-                        displayName = `rhel-${project.major}/kernel (RHSA fallback)`;
-                    } else {
-                        displayName = `rhel-${project.major}/kernel (RHEL CDN)`;
-                    }
+                    displayName = method === 'cdn'
+                        ? `rhel-${project.major}/kernel (RHEL CDN)`
+                        : `rhel-${project.major}/kernel (RHEL errata)`;
+                } else if (source === 'rocky-git') {
+                    displayName = `rocky/${project.branch} (staging git)`;
                 } else {
                     displayName = project.owner + '/' + project.repo;
                 }
                 
-                const nameLabel = new Gtk.Label({
+                const nameLabel = leftAlignLabel(new Gtk.Label({
                     label: displayName,
-                    halign: Gtk.Align.START,
-                    xalign: 0,
-                    hexpand: true,
                     width_chars: 30
-                });
+                }));
                 
                 if (project.lastRelease && project.lastRelease.html_url) {
                     const clickableBox = new Gtk.Button();
-                    clickableBox.set_child(nameLabel);
-                    clickableBox.set_has_frame(false);
+                    leftAlignButton(clickableBox, nameLabel);
                     clickableBox.connect('clicked', () => {
-                        // Open the URL
                         Gio.AppInfo.launch_default_for_uri(project.lastRelease.html_url, null);
-                        
-                        // Clear hasNewRelease flag if it's set
-                        if (project.hasNewRelease === true) {
-                            // Find the project in the projects array and clear the flag
-                            const projectIndex = projects.findIndex(p => {
-                                const pSource = p.source || 'github';
-                                const pFilter = (p.versionFilter === null || p.versionFilter === undefined || p.versionFilter === '') ? null : p.versionFilter;
-                                const projectFilter = (project.versionFilter === null || project.versionFilter === undefined || project.versionFilter === '') ? null : project.versionFilter;
-                                
-                                if (pSource === 'release-monitoring' && source === 'release-monitoring') {
-                                    return p.projectName === project.projectName && pFilter === projectFilter;
-                                } else if (pSource === 'rhel-cdn' && source === 'rhel-cdn') {
-                                    return String(p.major) === String(project.major);
-                                } else if (pSource === 'github' || !pSource || pSource === null) {
-                                    const isGitHub = (source === 'github' || !source || source === null);
-                                    return isGitHub && p.owner === project.owner && p.repo === project.repo && pFilter === projectFilter;
-                                }
-                                return false;
-                            });
-                            
-                            if (projectIndex !== -1) {
-                                projects[projectIndex].hasNewRelease = false;
-                                saveProjects();
-                                // Reload to get updated data
-                                loadProjects();
-                                // Rebuild table to remove highlighting
-                                rebuildTable(sortColumn, sortAscending);
-                            }
+
+                        if (project.hasNewRelease !== true) {
+                            return;
                         }
+                        const clickedId = projectIdentity(project);
+                        const clickedRelease = releaseIdentity(project.lastRelease);
+                        withProjectsLock(() => {
+                            loadProjects();
+                            const fresh = projects.find(p => projectIdentity(p) === clickedId);
+                            if (!fresh || fresh.hasNewRelease !== true) {
+                                return false;
+                            }
+                            // A newer check landed after this row was drawn.
+                            if (releaseIdentity(fresh.lastRelease) !== clickedRelease) {
+                                return false;
+                            }
+                            fresh.hasNewRelease = false;
+                            return saveProjects();
+                        });
+                        loadProjects();
+                        rebuildTable(sortColumn, sortAscending);
                     });
                     row.append(clickableBox);
                 } else {
@@ -359,16 +460,24 @@ app.connect('startup', () => {
                 }
                 
                 let releaseText = 'No releases found';
-                if (project.lastRelease) {
+                if (project.lastError) {
+                    const errShort = String(project.lastError).length > 60
+                        ? String(project.lastError).slice(0, 57) + '…'
+                        : String(project.lastError);
+                    if (project.lastRelease) {
+                        const ver = project.lastRelease.name || project.lastRelease.tag_name || project.lastRelease.version || 'unknown';
+                        releaseText = `${ver} ⚠ ${errShort}`;
+                    } else {
+                        releaseText = `⚠ ${errShort}`;
+                    }
+                } else if (project.lastRelease) {
                     releaseText = project.lastRelease.name || project.lastRelease.tag_name || project.lastRelease.version || 'unknown';
                 }
-                const releaseLabel = new Gtk.Label({
+                const releaseLabel = leftAlignLabel(new Gtk.Label({
                     label: releaseText,
-                    halign: Gtk.Align.START,
-                    xalign: 0,
-                    hexpand: true,
-                    width_chars: 25
-                });
+                    width_chars: 25,
+                    tooltip_text: project.lastError || releaseText
+                }));
                 row.append(releaseLabel);
                 
                 let dateText = '—';
@@ -379,13 +488,33 @@ app.connect('startup', () => {
                         month: 'short',
                         day: 'numeric'
                     });
+                    if (source === 'rhel-cdn'
+                        && project.lastRelease.source_method === 'cdn'
+                        && !project.lastRelease.advisory_id) {
+                        dateText = `${dateText} (pkg)`;
+                    }
                 }
-                const dateLabel = new Gtk.Label({
+                if (project.lastError && project.lastChecked) {
+                    const checked = new Date(project.lastChecked);
+                    const checkedStr = checked.toLocaleDateString('en-US', {
+                        month: 'short',
+                        day: 'numeric'
+                    });
+                    dateText = dateText === '—'
+                        ? `check failed ${checkedStr}`
+                        : `${dateText}; fail ${checkedStr}`;
+                }
+                const dateLabel = leftAlignLabel(new Gtk.Label({
                     label: dateText,
-                    halign: Gtk.Align.START,
-                    xalign: 0,
-                    width_chars: 20
-                });
+                    width_chars: 20,
+                    tooltip_text: project.lastError
+                        ? `Last error: ${project.lastError}`
+                        : (source === 'rhel-cdn' && project.lastRelease && project.lastRelease.advisory_id
+                            ? 'Date is the Hydra errata publication date'
+                            : (source === 'rhel-cdn' && project.lastRelease && project.lastRelease.source_method === 'cdn'
+                                ? 'Date is the RPM file time from CDN repo metadata'
+                                : (source === 'rhel-cdn' ? 'Date is the Hydra errata publication date' : '')))
+                }));
                 row.append(dateLabel);
                 
                 tableBox.append(row);
@@ -402,12 +531,9 @@ app.connect('startup', () => {
         const nameHeaderButton = new Gtk.Button();
         const nameHeaderLabel = new Gtk.Label({
             label: '<b>Project</b>',
-            use_markup: true,
-            halign: Gtk.Align.START,
-            xalign: 0
+            use_markup: true
         });
-        nameHeaderButton.set_child(nameHeaderLabel);
-        nameHeaderButton.set_has_frame(false);
+        leftAlignButton(nameHeaderButton, nameHeaderLabel);
         nameHeaderButton.connect('clicked', () => {
             if (sortColumn === 'project') {
                 sortAscending = !sortAscending;
@@ -417,19 +543,15 @@ app.connect('startup', () => {
             }
             rebuildTable(sortColumn, sortAscending);
         });
-        nameHeaderButton.set_hexpand(true);
         headerRow.append(nameHeaderButton);
         
         // Release header (clickable)
         const releaseHeaderButton = new Gtk.Button();
         const releaseHeaderLabel = new Gtk.Label({
             label: '<b>Latest Release</b>',
-            use_markup: true,
-            halign: Gtk.Align.START,
-            xalign: 0
+            use_markup: true
         });
-        releaseHeaderButton.set_child(releaseHeaderLabel);
-        releaseHeaderButton.set_has_frame(false);
+        leftAlignButton(releaseHeaderButton, releaseHeaderLabel);
         releaseHeaderButton.connect('clicked', () => {
             if (sortColumn === 'release') {
                 sortAscending = !sortAscending;
@@ -439,19 +561,15 @@ app.connect('startup', () => {
             }
             rebuildTable(sortColumn, sortAscending);
         });
-        releaseHeaderButton.set_hexpand(true);
         headerRow.append(releaseHeaderButton);
         
         // Date header (clickable)
         const dateHeaderButton = new Gtk.Button();
         const dateHeaderLabel = new Gtk.Label({
             label: '<b>Published Date</b>',
-            use_markup: true,
-            halign: Gtk.Align.START,
-            xalign: 0
+            use_markup: true
         });
-        dateHeaderButton.set_child(dateHeaderLabel);
-        dateHeaderButton.set_has_frame(false);
+        leftAlignButton(dateHeaderButton, dateHeaderLabel);
         dateHeaderButton.connect('clicked', () => {
             if (sortColumn === 'date') {
                 sortAscending = !sortAscending;
@@ -498,60 +616,46 @@ app.connect('startup', () => {
                 signalFile.replace_contents('', null, false, Gio.FileCreateFlags.NONE, null);
                 debugLog('Reload signal file created');
                 
-                // Store initial project count and identifiers to detect changes
-                const initialProjectCount = projects.length;
-                const initialProjectIds = projects.map(p => {
-                    const source = p.source || 'github';
-                    if (source === 'release-monitoring') {
-                        return p.projectName || p.owner || 'unknown';
-                    }
-                    if (source === 'rhel-cdn') {
-                        return `rhel-${p.major}/kernel`;
-                    }
-                    return `${p.owner}/${p.repo}`;
-                }).sort();
+                // Store initial snapshot to detect when the check finishes
+                const initialProjectIds = projects.map(projectRowId).sort();
+                const initialChecked = {};
+                projects.forEach(p => {
+                    initialChecked[projectRowId(p)] = p.lastChecked || '';
+                });
                 
-                // Wait a moment for the extension to process, then refresh the window
-                // Try multiple times in case the update takes a bit longer
+                // Wait until every project that was on screen has a new lastChecked.
+                // A cold CDN primary scan can outlast 20s, and RHEL finishing first
+                // must not hide a Rocky row that is still in flight.
                 let attempts = 0;
-                const maxAttempts = 10; // Increased to allow more time for new projects
+                const maxAttempts = 180;
                 const checkAndRefresh = () => {
                     attempts++;
                     if (loadProjects()) {
-                        // Check if projects changed (new project added, count changed, or releases updated)
-                        const currentProjectCount = projects.length;
-                        const currentProjectIds = projects.map(p => {
-                            const source = p.source || 'github';
-                            if (source === 'release-monitoring') {
-                                return p.projectName || p.owner || 'unknown';
-                            }
-                            if (source === 'rhel-cdn') {
-                                return `rhel-${p.major}/kernel`;
-                            }
-                            return `${p.owner}/${p.repo}`;
-                        }).sort();
-                        
-                        const projectCountChanged = currentProjectCount !== initialProjectCount;
+                        const currentProjectIds = projects.map(projectRowId).sort();
                         const projectIdsChanged = JSON.stringify(currentProjectIds) !== JSON.stringify(initialProjectIds);
-                        const hasReleases = projects.some(p => p.lastRelease);
+                        const allInitialChecked = Object.keys(initialChecked).every(id => {
+                            const proj = projects.find(p => projectRowId(p) === id);
+                            if (!proj) {
+                                return true;
+                            }
+                            return (proj.lastChecked || '') !== (initialChecked[id] || '');
+                        });
                         
-                        // Refresh if: count changed, IDs changed, releases found, or max attempts reached
-                        if (projectCountChanged || projectIdsChanged || hasReleases || attempts >= maxAttempts) {
-                            debugLog(`Reload: Refreshing - count changed: ${projectCountChanged}, IDs changed: ${projectIdsChanged}, has releases: ${hasReleases}, attempts: ${attempts}`);
+                        if (allInitialChecked || attempts >= maxAttempts) {
+                            debugLog(`Reload: Refreshing - idsChanged: ${projectIdsChanged}, allChecked: ${allInitialChecked}, attempts: ${attempts}`);
                             rebuildTable(sortColumn, sortAscending);
-                            return false; // Stop checking
+                            return false;
                         }
                     }
                     if (attempts < maxAttempts) {
-                        return true; // Continue checking
+                        return true;
                     }
-                    // Final refresh even if no changes detected
                     debugLog(`Reload: Final refresh after ${attempts} attempts`);
                     rebuildTable(sortColumn, sortAscending);
                     return false;
                 };
                 
-                // Check every 500ms for up to 5 seconds (increased from 2.5)
+                // Check every 500ms for up to 90 seconds
                 GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, checkAndRefresh);
             } catch (e) {
                 Logger.error(`Could not create reload signal file: ${e.message}`, e);
