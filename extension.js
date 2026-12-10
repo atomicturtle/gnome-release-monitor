@@ -35,6 +35,7 @@ export default class ReleaseMonitorExtension extends Extension {
         this._reloadInProgress = false;
         this._rhelRenewProc = null;
         this._rhelRenewInProgress = false;
+        this._sessionGen = 0;
         this._lastRhelRenewAttempt = 0;
         this._lastRhelRenewNotify = 0;
         this._checkInProgress = false;
@@ -496,29 +497,30 @@ export default class ReleaseMonitorExtension extends Extension {
      * @param {string} mode - setup|renew|refresh|disconnect
      * @returns {Promise<boolean>}
      */
-    _spawnRhelCertHelper(mode) {
+    async _spawnRhelCertHelper(mode) {
         if (this._rhelRenewInProgress) {
-            return Promise.resolve(false);
+            return false;
         }
 
         const helperPath = GLib.build_filenamev([this.path, 'rhelCertHelper.js']);
         if (!Gio.File.new_for_path(helperPath).query_exists(null)) {
             Logger.warn(`rhelCertHelper.js not found at ${helperPath}`);
-            return Promise.resolve(false);
+            return false;
         }
         if (!RhelCredentials.podmanAvailable()) {
             Logger.warn('Podman not available for RHEL cert renew');
-            return Promise.resolve(false);
+            return false;
         }
 
         let creds = null;
         if (mode === 'setup' || mode === 'renew') {
-            creds = RhelCredentials.lookup();
+            creds = await RhelCredentials.lookupAsync();
             if (!creds) {
-                return Promise.resolve(false);
+                return false;
             }
         }
 
+        const sessionGen = this._sessionGen;
         this._rhelRenewInProgress = true;
         return new Promise((resolve) => {
             try {
@@ -531,16 +533,30 @@ export default class ReleaseMonitorExtension extends Extension {
                 }
                 launcher.setenv('UNREGISTER_AFTER', '0', true);
                 const effectiveMode = mode === 'renew' ? 'renew' : mode;
-                this._rhelRenewProc = launcher.spawnv([
+                const proc = launcher.spawnv([
                     'gjs', '-m', helperPath, this.path, effectiveMode,
                 ]);
-                this._rhelRenewProc.wait_async(null, (proc, result) => {
-                    try {
-                        proc.wait_finish(result);
-                        const ok = proc.get_exit_status() === 0;
-                        Logger.info(`_spawnRhelCertHelper mode=${effectiveMode} exit=${proc.get_exit_status()}`);
+                this._rhelRenewProc = proc;
+                // Drain both pipes. wait_async alone deadlocks once the
+                // helper fills the 64KiB pipe buffer.
+                proc.communicate_utf8_async(null, null, (p, result) => {
+                    if (this._rhelRenewProc === p) {
                         this._rhelRenewProc = null;
-                        this._rhelRenewInProgress = false;
+                    }
+                    if (sessionGen !== this._sessionGen) {
+                        resolve(false);
+                        return;
+                    }
+                    this._rhelRenewInProgress = false;
+                    try {
+                        const [, stdout, stderr] = p.communicate_utf8_finish(result);
+                        const ok = p.get_successful();
+                        let detail = ((stderr || '') + '\n' + (stdout || '')).trim();
+                        if (creds && creds.password && detail.includes(creds.password)) {
+                            detail = detail.split(creds.password).join('[redacted]');
+                        }
+                        const last = detail.split('\n').filter(Boolean).pop() || '';
+                        Logger.info(`_spawnRhelCertHelper mode=${effectiveMode} exit=${p.get_exit_status()} ${last}`);
                         if (ok) {
                             this._readCertsStatusFile();
                             if (this.redhatCdnAPI) {
@@ -553,8 +569,6 @@ export default class ReleaseMonitorExtension extends Extension {
                         }
                         resolve(ok);
                     } catch (e) {
-                        this._rhelRenewProc = null;
-                        this._rhelRenewInProgress = false;
                         Logger.warn(`_spawnRhelCertHelper wait failed: ${e.message}`);
                         resolve(false);
                     }
@@ -586,6 +600,7 @@ export default class ReleaseMonitorExtension extends Extension {
             ? this.redhatCdnAPI._resolvePaths()
             : {certPath: '', keyPath: '', caPath: ''};
 
+        const sessionGen = this._sessionGen;
         return new Promise((resolve, reject) => {
             try {
                 const launcher = new Gio.SubprocessLauncher({
@@ -605,7 +620,13 @@ export default class ReleaseMonitorExtension extends Extension {
                 ]);
                 this._rhelFetchProc = proc;
                 proc.communicate_utf8_async(null, null, (p, result) => {
-                    this._rhelFetchProc = null;
+                    if (this._rhelFetchProc === p) {
+                        this._rhelFetchProc = null;
+                    }
+                    if (sessionGen !== this._sessionGen) {
+                        reject(new Error('Extension disabled'));
+                        return;
+                    }
                     try {
                         const [, stdout, stderr] = p.communicate_utf8_finish(result);
                         if (!p.get_successful()) {
@@ -631,6 +652,7 @@ export default class ReleaseMonitorExtension extends Extension {
     }
 
     async _maybeRenewRhelEntitlement(reason) {
+        const sessionGen = this._sessionGen;
         const now = GLib.get_monotonic_time();
         // Debounce full renew cycles (refresh+renew) to at most once per 10 minutes
         if (now - this._lastRhelRenewAttempt < 10 * 60 * 1000 * 1000) {
@@ -638,12 +660,20 @@ export default class ReleaseMonitorExtension extends Extension {
             return;
         }
 
+        if (this._getRhelCdnSetting('rhel-cdn-status') === 'disconnected') {
+            Logger.info(`_maybeRenewRhelEntitlement: skipped, entitlement disconnected (${reason})`);
+            return;
+        }
+
         if (!this._getRhelAutoRenew()) {
             this._notifyRhelRenewNeeded(reason);
             return;
         }
-        const hasCreds = RhelCredentials.hasCredentials();
-        if (!hasCreds) {
+        const creds = await RhelCredentials.lookupAsync();
+        if (sessionGen !== this._sessionGen) {
+            return;
+        }
+        if (!creds) {
             this._notifyRhelRenewNeeded(reason);
             return;
         }
@@ -652,8 +682,25 @@ export default class ReleaseMonitorExtension extends Extension {
         Logger.info(`Attempting RHEL CDN auto-renew (${reason})`);
         // Try refresh first (no password needed if container still registered)
         let ok = await this._spawnRhelCertHelper('refresh');
+        if (sessionGen !== this._sessionGen) {
+            return;
+        }
         if (!ok) {
+            this._readCertsStatusFile();
+            if (this._getRhelCdnSetting('rhel-cdn-status') === 'disconnected') {
+                Logger.info('_maybeRenewRhelEntitlement: disconnect won the race, not re-registering');
+                return;
+            }
+            if (!(await RhelCredentials.lookupAsync())) {
+                return;
+            }
+            if (sessionGen !== this._sessionGen) {
+                return;
+            }
             ok = await this._spawnRhelCertHelper('renew');
+        }
+        if (sessionGen !== this._sessionGen) {
+            return;
         }
         if (ok) {
             try {
@@ -977,6 +1024,10 @@ export default class ReleaseMonitorExtension extends Extension {
     }
 
     disable() {
+        // Invalidate in-flight callbacks before they can clear the next
+        // enable session's process handles or start renew while disabled.
+        this._sessionGen = (this._sessionGen || 0) + 1;
+
         // Cancel in-flight RHEL cert helper
         if (this._rhelRenewProc) {
             try {
@@ -1157,15 +1208,19 @@ export default class ReleaseMonitorExtension extends Extension {
             Logger.debug('checkForUpdates: already running, skip');
             return;
         }
+        const sessionGen = this._sessionGen;
         this._checkInProgress = true;
         try {
             await this._checkForUpdatesWork();
         } finally {
-            this._checkInProgress = false;
+            if (sessionGen === this._sessionGen) {
+                this._checkInProgress = false;
+            }
         }
     }
 
     async _checkForUpdatesWork() {
+        const sessionGen = this._sessionGen;
         // Reload config to get latest projects (in case they were added via prefs.js)
         this.configManager.load();
         const projects = this.configManager.getProjects();
@@ -1182,8 +1237,25 @@ export default class ReleaseMonitorExtension extends Extension {
                     this._getRhelCdnSetting('rhel-cdn-ca-path')
                 );
                 const health = await this.redhatCdnAPI.getCertHealth({liveProbe: false, major: '9'});
+                if (this._sessionGen !== sessionGen) {
+                    return;
+                }
                 if (health.status === 'missing') {
-                    Logger.debug('RHEL entitlement certs not configured; Hydra kernel fetch does not need them');
+                    const cdnStatus = this._getRhelCdnSetting('rhel-cdn-status');
+                    if (cdnStatus === 'connected' || cdnStatus === 'error') {
+                        Logger.info(`RHEL CDN certs missing for a connected account: ${health.message}`);
+                        await this._maybeRenewRhelEntitlement(health.message);
+                        if (this._sessionGen !== sessionGen) {
+                            return;
+                        }
+                        this.redhatCdnAPI.setCertificatePaths(
+                            this._getRhelCdnSetting('rhel-cdn-cert-path'),
+                            this._getRhelCdnSetting('rhel-cdn-key-path'),
+                            this._getRhelCdnSetting('rhel-cdn-ca-path')
+                        );
+                    } else {
+                        Logger.debug('RHEL entitlement certs not configured; Hydra kernel fetch does not need them');
+                    }
                 } else if (!health.ok || health.status === 'expiring') {
                     Logger.info(`RHEL CDN health: ${health.status} — ${health.message}`);
                     if (!health.ok) {
@@ -1204,6 +1276,9 @@ export default class ReleaseMonitorExtension extends Extension {
         
         // Run sequentially to avoid ConfigManager save/load races wiping updates
         for (const project of projects) {
+            if (this._sessionGen !== sessionGen) {
+                return;
+            }
             await (async () => {
             try {
                 const source = project.source || 'github'; // Default to github for backward compatibility
@@ -1229,6 +1304,10 @@ export default class ReleaseMonitorExtension extends Extension {
                         this._getRhelCdnSetting('rhel-cdn-ca-path')
                     );
                     release = await this._spawnRhelCdnFetch(major, arch);
+                    if (release && release.cdn_auth_error) {
+                        Logger.warn(`RHEL CDN auth failed, keeping Hydra result: ${release.cdn_auth_error}`);
+                        await this._maybeRenewRhelEntitlement(release.cdn_auth_error);
+                    }
                 } else if (source === 'rocky-git') {
                     const branch = project.branch || project.repo;
                     projectIdentifier = `rocky/${branch}`;
@@ -1254,6 +1333,16 @@ export default class ReleaseMonitorExtension extends Extension {
                         if (!project.lastRelease) {
                             Logger.info(`checkForUpdates: No previous release for ${projectIdentifier}, storing baseline (no notification)`);
                             return false;
+                        }
+
+                        // Rocky import tips can keep the same NEVRA and timestamp
+                        // while moving to a new commit. That is still a new build.
+                        if (source === 'rocky-git'
+                            && release.commit_id
+                            && project.lastRelease.commit_id
+                            && release.commit_id !== project.lastRelease.commit_id) {
+                            Logger.info(`checkForUpdates: Rocky commit changed from ${project.lastRelease.commit_id} to ${release.commit_id} for ${projectIdentifier}`);
+                            return true;
                         }
                         
                         // Get published dates for comparison (most reliable indicator)

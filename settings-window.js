@@ -238,7 +238,7 @@ app.connect('startup', () => {
     rhelCertBox.append(rhelCertLabel);
 
     const rhelCertDesc = new Gtk.Label({
-        label: 'Connect with your Red Hat account to monitor RHEL kernels via CDN. Credentials are stored in GNOME Keyring (never in settings files). Requires Podman. There is no RHSA fallback.',
+        label: 'Connect with your Red Hat account to monitor RHEL kernels via CDN. Credentials are stored in GNOME Keyring (never in settings files). Requires Podman. Without a connection, kernel checks use public Hydra errata.',
         halign: Gtk.Align.START,
         wrap: true
     });
@@ -267,19 +267,14 @@ app.connect('startup', () => {
         }
     })();
     const podmanOk = RhelCredentials.podmanAvailable();
-    const storedUser = RhelCredentials.lookupUsername();
 
     let initialStatus = currentCdnStatus || '';
     if (!podmanOk) {
         initialStatus = 'Podman not found — install podman to connect (e.g. dnf install podman)';
-    } else if (hasLocalCerts && storedUser) {
-        initialStatus = initialStatus || `Connected as ${storedUser}`;
     } else if (hasLocalCerts) {
-        initialStatus = initialStatus || 'Certificates present (no Keyring credentials for auto-renew)';
-    } else if (storedUser) {
-        initialStatus = `Credentials saved for ${storedUser}, but certificates are missing — click Connect / Renew`;
+        initialStatus = initialStatus || 'Certificates present';
     } else {
-        initialStatus = 'Needs setup — enter Red Hat credentials and click Connect';
+        initialStatus = initialStatus || 'Needs setup — enter Red Hat credentials and click Connect';
     }
 
     const rhelStatusLabel = new Gtk.Label({
@@ -296,7 +291,20 @@ app.connect('startup', () => {
 
     const rhUserEntry = new Gtk.Entry({
         placeholder_text: 'Red Hat username',
-        text: storedUser || ''
+        text: ''
+    });
+    RhelCredentials.lookupAsync().then((creds) => {
+        if (!creds) {
+            return;
+        }
+        if (!rhUserEntry.get_text()) {
+            rhUserEntry.set_text(creds.username);
+        }
+        if (hasLocalCerts) {
+            setRhelStatus(currentCdnStatus || `Connected as ${creds.username}`);
+        } else {
+            setRhelStatus(`Credentials saved for ${creds.username}, but certificates are missing — click Connect / Renew`);
+        }
     });
     rhelCertBox.append(rhUserEntry);
 
@@ -394,7 +402,7 @@ app.connect('startup', () => {
         }
         // Prefer typed password; fall back to Keyring for renew without retyping
         if (!password) {
-            const stored = RhelCredentials.lookup();
+            const stored = await RhelCredentials.lookupAsync();
             if (stored && stored.username === username) {
                 password = stored.password;
             }
@@ -408,7 +416,7 @@ app.connect('startup', () => {
         setRhelStatus('Connecting… this may take a minute (Podman pull / RHSM register).');
         const result = await runHelper('setup', username, password);
         if (result.ok) {
-            RhelCredentials.store(username, password);
+            await RhelCredentials.storeAsync(username, password);
             rhPassEntry.set_text('');
             setRhelStatus(`Connected as ${username}`);
             writeSignal('certs-updated', '');
@@ -427,7 +435,7 @@ app.connect('startup', () => {
         setBusy(true);
         setRhelStatus('Disconnecting…');
         const result = await runHelper('disconnect', null, null);
-        RhelCredentials.clear();
+        await RhelCredentials.clearAsync();
         rhPassEntry.set_text('');
         if (result.ok) {
             setRhelStatus('Disconnected. Certificates and Keyring credentials removed.');
@@ -496,7 +504,7 @@ app.connect('startup', () => {
         label: 'Save',
         css_classes: ['suggested-action']
     });
-    saveButton.connect('clicked', () => {
+    saveButton.connect('clicked', async () => {
         const newPosition = iconPositionCombo.get_active_id();
         const newMinutes = refreshIntervalSpin.get_value_as_int();
         const newInterval = newMinutes * 60;
@@ -510,7 +518,7 @@ app.connect('startup', () => {
         const username = rhUserEntry.get_text().trim();
         const password = rhPassEntry.get_text();
         if (username && password) {
-            RhelCredentials.store(username, password);
+            await RhelCredentials.storeAsync(username, password);
             rhPassEntry.set_text('');
         }
 

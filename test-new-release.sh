@@ -13,11 +13,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
     exit 1
 fi
 
-# Create backup
-echo "Creating backup of projects.json..."
-cp "$CONFIG_FILE" "$BACKUP_FILE"
-
-# Check if jq is available
+# Check if jq is available before touching the backup
 if ! command -v jq &> /dev/null; then
     echo "Error: jq is required but not installed."
     echo "Install it with: sudo dnf install jq"
@@ -49,6 +45,17 @@ if ! [[ "$PROJECT_NUM" =~ ^[0-9]+$ ]] || [ "$PROJECT_NUM" -lt 1 ] || [ "$PROJECT
     echo "Please provide a number between 1 and $PROJECT_COUNT"
     exit 1
 fi
+
+# Back up only after validation, and never replace an existing backup.
+# A second run would otherwise save the already-modified config.
+if [ -f "$BACKUP_FILE" ]; then
+    echo "Error: Backup already exists: $BACKUP_FILE"
+    echo "Run ./restore-projects.sh before simulating another release."
+    exit 1
+fi
+
+echo "Creating backup of projects.json..."
+cp "$CONFIG_FILE" "$BACKUP_FILE"
 
 PROJECT_INDEX=$((PROJECT_NUM - 1))
 

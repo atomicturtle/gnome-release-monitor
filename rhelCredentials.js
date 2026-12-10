@@ -109,6 +109,104 @@ export function clear() {
     }
 }
 
+function _parsePayload(payload) {
+    if (!payload) {
+        return null;
+    }
+    try {
+        const data = JSON.parse(payload);
+        if (!data.username || !data.password) {
+            return null;
+        }
+        return {username: data.username, password: data.password};
+    } catch (e) {
+        return null;
+    }
+}
+
+/**
+ * Async keyring lookup. Settings and the Shell must not call the sync
+ * libsecret APIs on the GTK thread.
+ *
+ * @returns {Promise<{username: string, password: string}|null>}
+ */
+export function lookupAsync() {
+    return new Promise((resolve) => {
+        try {
+            Secret.password_lookup(SCHEMA, ATTRS, null, (_source, result) => {
+                try {
+                    resolve(_parsePayload(Secret.password_lookup_finish(result)));
+                } catch (e) {
+                    Logger.debug(`rhelCredentials.lookupAsync: ${e.message}`);
+                    resolve(null);
+                }
+            });
+        } catch (e) {
+            Logger.debug(`rhelCredentials.lookupAsync: ${e.message}`);
+            resolve(null);
+        }
+    });
+}
+
+/**
+ * @param {string} username
+ * @param {string} password
+ * @returns {Promise<boolean>}
+ */
+export function storeAsync(username, password) {
+    return new Promise((resolve) => {
+        if (!username || !password) {
+            resolve(false);
+            return;
+        }
+        try {
+            const payload = JSON.stringify({username, password});
+            Secret.password_store(
+                SCHEMA,
+                ATTRS,
+                Secret.COLLECTION_DEFAULT,
+                LABEL,
+                payload,
+                null,
+                (_source, result) => {
+                    try {
+                        Secret.password_store_finish(result);
+                        resolve(true);
+                    } catch (e) {
+                        Logger.error(`rhelCredentials.storeAsync failed: ${e.message}`, e);
+                        resolve(false);
+                    }
+                }
+            );
+        } catch (e) {
+            Logger.error(`rhelCredentials.storeAsync failed: ${e.message}`, e);
+            resolve(false);
+        }
+    });
+}
+
+/**
+ * @returns {Promise<boolean>}
+ */
+export function clearAsync() {
+    return new Promise((resolve) => {
+        try {
+            Secret.password_clear(SCHEMA, ATTRS, null, (_source, result) => {
+                try {
+                    Secret.password_clear_finish(result);
+                    resolve(true);
+                } catch (e) {
+                    Logger.warn(`rhelCredentials.clearAsync failed: ${e.message}`);
+                    resolve(false);
+                }
+            });
+        } catch (e) {
+            Logger.warn(`rhelCredentials.clearAsync failed: ${e.message}`);
+            resolve(false);
+        }
+    });
+}
+
 /**
  * Whether podman is available on PATH.
  *

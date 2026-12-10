@@ -222,46 +222,100 @@ prompt_credentials() {
 
 register_in_container() {
     echo "Registering with Red Hat Subscription Manager ..."
-    # Pass credentials only into this exec; do not echo them.
-    if ! podman exec \
-        -e RH_USER="${RH_USER}" \
-        -e RH_PASSWORD="${RH_PASSWORD}" \
+    # Pass the variable names, not the values. `podman exec -e NAME=value`
+    # puts the password in podman's argv, which other local users can read.
+    # subscription-manager's --password likewise lands in the child argv, so
+    # the password is written to its prompt on a pty instead.
+    if ! podman exec -i \
+        -e RH_USER \
+        -e RH_PASSWORD \
         "${CONTAINER_NAME}" \
-        bash -c '
-            set -euo pipefail
-            user="$RH_USER"
-            pass="$RH_PASSWORD"
-            unset RH_USER RH_PASSWORD
+        bash -s <<'EOS'
+set -euo pipefail
+if ! command -v subscription-manager >/dev/null 2>&1; then
+    echo "subscription-manager missing in image" >&2
+    exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 missing in image" >&2
+    exit 1
+fi
 
-            if ! command -v subscription-manager >/dev/null 2>&1; then
-                echo "subscription-manager missing in image" >&2
-                exit 1
-            fi
+subscription-manager clean >/dev/null 2>&1 || true
+subscription-manager unregister >/dev/null 2>&1 || true
 
-            subscription-manager clean >/dev/null 2>&1 || true
-            subscription-manager unregister >/dev/null 2>&1 || true
+python3 - <<'PY'
+import os, pty, select, sys
 
-            if ! subscription-manager register --username="$user" --password="$pass" --name="release-monitor-cdn" 2>/tmp/rhsm-reg.err; then
-                echo "Registration failed:" >&2
-                cat /tmp/rhsm-reg.err >&2
-                exit 1
-            fi
-            unset user pass
+user = os.environ.get("RH_USER", "")
+password = os.environ.pop("RH_PASSWORD", "")
+os.environ.pop("RH_USER", None)
+if not user or not password:
+    sys.stderr.write("missing credentials\n")
+    sys.exit(1)
 
-            subscription-manager attach --auto >/dev/null 2>&1 || true
-            subscription-manager refresh >/dev/null 2>&1 || true
+cmd = [
+    "subscription-manager", "register",
+    "--username", user,
+    "--name", "release-monitor-cdn",
+]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(cmd[0], cmd)
 
-            for i in $(seq 1 30); do
-                if find /etc/pki/entitlement -maxdepth 1 -name "*-key.pem" 2>/dev/null | grep -q .; then
-                    exit 0
-                fi
-                sleep 1
-            done
-            echo "No entitlement PEMs found under /etc/pki/entitlement after register" >&2
-            ls -la /etc/pki/entitlement >&2 || true
-            subscription-manager status >&2 || true
-            exit 1
-        '; then
+sent = False
+collected = b""
+while True:
+    try:
+        ready, _, _ = select.select([fd], [], [], 90)
+    except InterruptedError:
+        continue
+    if not ready:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+        sys.stderr.write("registration timed out waiting for subscription-manager\n")
+        sys.exit(1)
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    collected += chunk
+    if not sent and b"assword" in collected.lower():
+        os.write(fd, password.encode() + b"\n")
+        sent = True
+
+_, status = os.waitpid(pid, 0)
+code = os.waitstatus_to_exitcode(status)
+text = collected.decode("utf-8", "replace").replace(password, "[redacted]")
+if code != 0:
+    sys.stderr.write(text[-4000:])
+    sys.exit(code)
+if not sent:
+    sys.stderr.write("subscription-manager exited without a password prompt\n")
+    sys.stderr.write(text[-2000:])
+    sys.exit(1)
+PY
+
+unset RH_USER RH_PASSWORD
+subscription-manager attach --auto >/dev/null 2>&1 || true
+subscription-manager refresh >/dev/null 2>&1 || true
+
+for i in $(seq 1 30); do
+    if find /etc/pki/entitlement -maxdepth 1 -name "*-key.pem" 2>/dev/null | grep -q .; then
+        exit 0
+    fi
+    sleep 1
+done
+echo "No entitlement PEMs found under /etc/pki/entitlement after register" >&2
+ls -la /etc/pki/entitlement >&2 || true
+subscription-manager status >&2 || true
+exit 1
+EOS
+    then
         die "subscription-manager registration / entitlement export failed (is Developer Subscription active?)"
     fi
     if ! consumer_is_valid; then

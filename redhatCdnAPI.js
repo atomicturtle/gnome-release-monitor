@@ -435,7 +435,9 @@ export const RedhatCdnAPI = class {
         const tagRe =
             /<\/package>|<package\b[^>]*\/?>|<name>([^<]*)<\/name>|<arch>([^<]*)<\/arch>|<version\b([^>]*)\/?>|<time\b([^>]*)\/?>/g;
         let match;
+        let consumed = 0;
         while ((match = tagRe.exec(xml)) !== null) {
+            consumed = tagRe.lastIndex;
             const raw = match[0];
             if (raw.startsWith('</package')) {
                 best = this._finishPkgState(pkg, major, arch, best);
@@ -454,7 +456,7 @@ export const RedhatCdnAPI = class {
                     || this._xmlAttr(match[4], 'build');
             }
         }
-        return best;
+        return {best, consumed};
     }
 
     _scanPrimaryStream(istream, major, arch) {
@@ -478,17 +480,18 @@ export const RedhatCdnAPI = class {
                 if (!bytes || bytes.get_size() === 0) {
                     break;
                 }
-                const text = carry + decoder.decode(bytes.get_data());
-                const cut = text.lastIndexOf('>');
-                if (cut < 0) {
-                    carry = text.length > 4096 ? text.slice(-4096) : text;
-                    continue;
-                }
-                best = this._consumePrimaryTags(text.slice(0, cut + 1), pkg, best, major, arch);
-                carry = text.slice(cut + 1);
+                // stream:true keeps a split UTF-8 sequence in the decoder.
+                // _consumePrimaryTags reports how far the last complete tag
+                // ended so a chunk split inside <name>kernel</name> stays in carry.
+                const text = carry + decoder.decode(bytes.get_data(), {stream: true});
+                const parsed = this._consumePrimaryTags(text, pkg, best, major, arch);
+                best = parsed.best;
+                carry = text.slice(parsed.consumed);
             }
-            if (carry) {
-                best = this._consumePrimaryTags(carry, pkg, best, major, arch);
+            const tail = carry + decoder.decode();
+            if (tail) {
+                const parsed = this._consumePrimaryTags(tail, pkg, best, major, arch);
+                best = parsed.best;
             }
             best = this._finishPkgState(pkg, major, arch, best);
         } finally {
@@ -539,6 +542,13 @@ export const RedhatCdnAPI = class {
         Logger.info(`RedhatCdnAPI: CDN primary ${primaryUrl}`);
         const primary = await this._sendStream(primaryUrl, true);
         if (primary.status !== 200 || !primary.stream) {
+            if (primary.stream) {
+                try {
+                    primary.stream.close(null);
+                } catch (e) {
+                    // ignore
+                }
+            }
             throw new Error(`CDN primary.xml.gz HTTP ${primary.status}`);
         }
 
@@ -558,18 +568,19 @@ export const RedhatCdnAPI = class {
         };
     }
 
-    _hydraKernelSearchUrl() {
+    _hydraKernelSearchUrl(major, start = 0) {
         // Same KCS search distro-tools apollo/rherrata uses. Include RHBA/RHEA,
         // not only RHSA. Do not encode '*' — Solr needs the wildcard literal.
+        // Restrict to this major so a busy RHEL 9/10 page cannot hide RHEL 8.
         return (
-            `${this.hydraSearchBase}?q=portal_package:kernel*` +
-            '&rows=100&sort=portal_publication_date+desc&start=0' +
+            `${this.hydraSearchBase}?q=portal_package:kernel*.el${major}*` +
+            `&rows=100&sort=portal_publication_date+desc&start=${start}` +
             '&fq=documentKind:Errata&fq=detectedProducts:rhel'
         );
     }
 
-    async _getLatestFromHydra(major, arch = 'x86_64') {
-        const url = this._hydraKernelSearchUrl();
+    async _fetchHydraDocs(major, start) {
+        const url = this._hydraKernelSearchUrl(major, start);
         Logger.info(`RedhatCdnAPI: Hydra errata search ${url}`);
         const res = await this._sendAndRead(url, false, {
             'User-Agent':
@@ -579,51 +590,58 @@ export const RedhatCdnAPI = class {
         if (res.status !== 200 || !res.data) {
             throw new Error(`Hydra errata search HTTP ${res.status}`);
         }
-
         let body;
         try {
             body = JSON.parse(this._bytesToString(res.data));
         } catch (e) {
             throw new Error(`Failed to parse Hydra response: ${e.message}`);
         }
-
-        const docs = body && body.response && Array.isArray(body.response.docs)
+        return body && body.response && Array.isArray(body.response.docs)
             ? body.response.docs
             : [];
-        if (docs.length === 0) {
-            throw new Error('Hydra errata search returned no kernel advisories');
-        }
+    }
 
-        let best = null;
-        let bestMeta = null;
-        for (const advisory of docs) {
-            const packages = advisory.portal_package || [];
-            for (const raw of packages) {
-                const pkg = this._normalizeHydraPackage(raw);
-                if (!this._isMainKernelPackage(pkg)) {
-                    continue;
+    async _getLatestFromHydra(major, arch = 'x86_64') {
+        const matches = [];
+        // Three pages covers a major whose newest main kernel is not in the
+        // first 100 kernel* advisories (kernel-rt, headers, EUS, debuginfo).
+        for (let page = 0; page < 3; page++) {
+            const docs = await this._fetchHydraDocs(major, page * 100);
+            for (const advisory of docs) {
+                const packages = advisory.portal_package || [];
+                for (const raw of packages) {
+                    const pkg = this._normalizeHydraPackage(raw);
+                    if (!this._isMainKernelPackage(pkg)) {
+                        continue;
+                    }
+                    if (!this._majorMatchesPackage(pkg, major)) {
+                        continue;
+                    }
+                    const evr = this._extractKernelNvra(pkg);
+                    if (!evr || evr.arch !== arch) {
+                        continue;
+                    }
+                    matches.push({evr, advisory});
                 }
-                if (!this._majorMatchesPackage(pkg, major)) {
-                    continue;
-                }
-                const evr = this._extractKernelNvra(pkg);
-                if (!evr || evr.arch !== arch) {
-                    continue;
-                }
-                if (!best || this.compareEvr(evr, best) > 0) {
-                    best = evr;
-                    bestMeta = advisory;
-                }
+            }
+            if (docs.length < 100) {
+                break;
             }
         }
 
-        if (!best || !bestMeta) {
+        if (matches.length === 0) {
             throw new Error(
                 `No kernel package for RHEL ${major} ${arch} in recent Hydra errata`
             );
         }
 
-        return {evr: best, advisory: bestMeta};
+        let best = matches[0];
+        for (const match of matches) {
+            if (this.compareEvr(match.evr, best.evr) > 0) {
+                best = match;
+            }
+        }
+        return {evr: best.evr, advisory: best.advisory, matches};
     }
 
     _kernelRelease(major, evr, {
@@ -703,34 +721,36 @@ export const RedhatCdnAPI = class {
             throw new Error(cdnMsg ? `${cdnMsg}; ${hydraMsg}` : hydraMsg);
         }
 
-        if (cdnHit && hydraHit) {
-            const cmp = this.compareEvr(cdnHit.evr, hydraHit.evr);
-            if (cmp > 0) {
-                return this._kernelRelease(majorStr, cdnHit.evr, {
-                    source_method: 'cdn',
-                    published_at: cdnHit.published_at || null,
-                });
-            }
-            if (cmp === 0) {
+        const cdnAuthError = cdnSettled && cdnSettled.status === 'rejected'
+            && /HTTP (401|403)\b/.test(cdnSettled.reason.message || '')
+            ? cdnSettled.reason.message
+            : null;
+
+        // A successful CDN read is the installable NEVRA. A newer Hydra
+        // advisory is not in the repo yet, so it must not replace it.
+        // Attach Hydra metadata only when an advisory names that same EVR.
+        if (cdnHit) {
+            const same = hydraHit && Array.isArray(hydraHit.matches)
+                ? hydraHit.matches.find(m => this.compareEvr(m.evr, cdnHit.evr) === 0)
+                : null;
+            if (same) {
                 return this._releaseFromHydraAdvisory(
-                    majorStr, cdnHit.evr, hydraHit.advisory, 'cdn'
+                    majorStr, cdnHit.evr, same.advisory, 'cdn'
                 );
             }
-            return this._releaseFromHydraAdvisory(
-                majorStr, hydraHit.evr, hydraHit.advisory, 'hydra'
-            );
-        }
-
-        if (cdnHit) {
             return this._kernelRelease(majorStr, cdnHit.evr, {
                 source_method: 'cdn',
                 published_at: cdnHit.published_at || null,
             });
         }
 
-        return this._releaseFromHydraAdvisory(
+        const release = this._releaseFromHydraAdvisory(
             majorStr, hydraHit.evr, hydraHit.advisory, 'hydra'
         );
+        if (cdnAuthError) {
+            release.cdn_auth_error = cdnAuthError;
+        }
+        return release;
     }
 
     /**
@@ -811,6 +831,15 @@ export const RedhatCdnAPI = class {
         }
 
         const notAfter = await this._parseCertNotAfter(certPath);
+        if (!notAfter) {
+            return {
+                ok: false,
+                status: 'unreadable',
+                message: 'Could not read certificate expiry (openssl x509 failed or is not installed)',
+                notAfter: null,
+                httpStatus: null,
+            };
+        }
         if (notAfter) {
             const now = Date.now();
             if (notAfter.getTime() <= now) {

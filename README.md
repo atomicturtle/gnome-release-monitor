@@ -2,7 +2,7 @@
 
 A GNOME Shell extension that monitors GitHub projects, release-monitoring.org, RHEL kernel errata, and Rocky staging kernel git branches for new releases and notifies you when they become available.
 
-Supports GNOME Shell 45–50 (Fedora 44 / GNOME 50 included).
+Supports GNOME Shell 45–51 (Fedora 44 / GNOME 50 and Fedora 45 / GNOME 51 included).
 
 ## Features
 
