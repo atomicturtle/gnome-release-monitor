@@ -17,11 +17,11 @@ Supports GNOME Shell 45–51.
 
 ### RPM
 
-Rocky Linux 10, Fedora 44, and Fedora 45. The package is in the Atomic testing channel. Run the installer as root, then install the RPM with that channel enabled:
+Rocky Linux 10, Fedora 44, and Fedora 45. Run the Atomic installer as root, then install the RPM:
 
 ```bash
 wget -q -O - https://updates.atomicorp.com/installers/atomic | sh
-dnf install --enablerepo=atomic-testing gnome-release-monitor
+dnf install gnome-release-monitor
 ```
 
 Log out and back in, then enable the extension:
