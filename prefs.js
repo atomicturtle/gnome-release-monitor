@@ -667,11 +667,9 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
             displayName = (project.projectName || project.owner || 'unknown') + ' (release-monitoring.org)';
         } else if (source === 'rhel-cdn') {
             const method = project.lastRelease && project.lastRelease.source_method;
-            if (method === 'cdn') {
-                displayName = `rhel-${project.major}/kernel (RHEL errata)`;
-            } else {
-                displayName = `rhel-${project.major}/kernel (RHEL errata)`;
-            }
+            displayName = method === 'cdn'
+                ? `rhel-${project.major}/kernel (RHEL CDN)`
+                : `rhel-${project.major}/kernel (RHEL errata)`;
         } else if (source === 'rocky-git') {
             displayName = `rocky/${project.branch} (staging git)`;
         } else {
@@ -858,7 +856,7 @@ export default class ReleaseMonitorPreferences extends ExtensionPreferences {
         const sourceCombo = new Gtk.ComboBoxText();
         sourceCombo.append('github', 'GitHub');
         sourceCombo.append('release-monitoring', 'release-monitoring.org');
-        sourceCombo.append('rhel-cdn', 'RHEL Kernel (errata)');
+        sourceCombo.append('rhel-cdn', 'RHEL Kernel (CDN / errata)');
         sourceCombo.append('rocky-git', 'Rocky Kernel (staging git)');
         sourceCombo.set_active_id('github');
         box.append(sourceCombo);

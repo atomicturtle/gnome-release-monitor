@@ -1,7 +1,7 @@
 #!/usr/bin/env -S gjs -m
 /**
- * Fetches latest kernel for RHEL 8/9/10 via Red Hat Hydra errata.
- * No CDN entitlement certificates required.
+ * Fetches latest kernel for RHEL 8/9/10 via CDN (when entitled) and
+ * Hydra errata overlay/fallback.
  *
  * Usage:
  *   ./test-rhel-kernels.js
@@ -24,8 +24,8 @@ if (majors.length === 0) {
 
 const api = new RedhatCdnAPI();
 
-print('RHEL kernel monitor — Hydra errata test');
-print('=======================================');
+print('RHEL kernel monitor — CDN / Hydra test');
+print('======================================');
 print('');
 
 let failures = 0;

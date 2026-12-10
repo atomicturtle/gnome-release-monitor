@@ -2,7 +2,7 @@
   "uuid": "release-monitor@atomicrocketturtle.com",
   "name": "Release Monitor",
   "description": "Monitor GitHub, release-monitoring.org, RHEL kernel errata, and Rocky staging kernel git branches for new releases",
-  "version": "1.2.7",
+  "version": "1.2.9",
   "shell-version": [
     "45",
     "46",

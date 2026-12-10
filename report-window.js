@@ -425,7 +425,9 @@ app.connect('startup', () => {
                         month: 'short',
                         day: 'numeric'
                     });
-                    if (source === 'rhel-cdn' && project.lastRelease.source_method === 'cdn') {
+                    if (source === 'rhel-cdn'
+                        && project.lastRelease.source_method === 'cdn'
+                        && !project.lastRelease.advisory_id) {
                         dateText = `${dateText} (pkg)`;
                     }
                 }
@@ -444,9 +446,11 @@ app.connect('startup', () => {
                     width_chars: 20,
                     tooltip_text: project.lastError
                         ? `Last error: ${project.lastError}`
-                        : (source === 'rhel-cdn' && project.lastRelease && project.lastRelease.source_method === 'hydra'
+                        : (source === 'rhel-cdn' && project.lastRelease && project.lastRelease.advisory_id
                             ? 'Date is the Hydra errata publication date'
-                            : (source === 'rhel-cdn' ? 'Date is RPM package file time from CDN metadata' : ''))
+                            : (source === 'rhel-cdn' && project.lastRelease && project.lastRelease.source_method === 'cdn'
+                                ? 'Date is the RPM file time from CDN repo metadata'
+                                : (source === 'rhel-cdn' ? 'Date is the Hydra errata publication date' : '')))
                 }));
                 row.append(dateLabel);
                 

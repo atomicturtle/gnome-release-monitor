@@ -1,8 +1,9 @@
 #!/usr/bin/env -S gjs -m
 /**
- * Fetch the newest RHEL kernel NEVRA from Red Hat Hydra errata search
- * (RHSA/RHBA/RHEA). Spawned from the extension so Soup I/O stays off
- * gnome-shell's main loop. No CDN entitlement required.
+ * Fetch the newest RHEL kernel NEVRA. Prefers cdn.redhat.com BaseOS
+ * primary.xml when entitlement PEMs are present; Hydra errata is the
+ * overlay (advisory URL) and fallback. Spawned from the extension so
+ * Soup I/O stays off gnome-shell's main loop.
  *
  * Usage:
  *   gjs -m rhelCdnFetch.js <major> [arch]

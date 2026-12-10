@@ -5,14 +5,16 @@ import GLib from 'gi://GLib';
 import * as Logger from './logger.js';
 
 // ============================================================================
-// RedhatCdnAPI - Latest RHEL kernel from Hydra errata (RHSA/RHBA/RHEA)
+// RedhatCdnAPI - Latest RHEL kernel NEVRA from CDN primary.xml (when
+// entitled) with Hydra errata overlay/fallback (RHSA/RHBA/RHEA).
 // ============================================================================
 export const RedhatCdnAPI = class {
     constructor(certPath = null, keyPath = null, caPath = null) {
         this.session = new Soup.Session();
         this.session.timeout = 60;
         this.cdnSession = new Soup.Session();
-        this.cdnSession.timeout = 60;
+        // BaseOS primary.xml.gz can exceed 100MB when the repo keeps history.
+        this.cdnSession.timeout = 180;
         this.certPath = certPath;
         this.keyPath = keyPath;
         this.caPath = caPath;
@@ -174,6 +176,47 @@ export const RedhatCdnAPI = class {
         });
     }
 
+    _sendStream(url, useClientCert = false, extraHeaders = null) {
+        const message = Soup.Message.new('GET', url);
+        const userAgent = extraHeaders && extraHeaders['User-Agent']
+            ? extraHeaders['User-Agent']
+            : 'libdnf (Release Monitor; generic; Linux.x86_64)';
+        const accept = extraHeaders && extraHeaders.Accept
+            ? extraHeaders.Accept
+            : '*/*';
+        message.request_headers.append('User-Agent', userAgent);
+        message.request_headers.append('Accept', accept);
+        try {
+            if (message.set_force_http1) {
+                message.set_force_http1(true);
+            }
+        } catch (e) {
+            // Older libsoup — HTTP version is not controllable
+        }
+        if (useClientCert) {
+            this._applyClientCert(message);
+        }
+
+        const session = useClientCert ? this.cdnSession : this.session;
+
+        return new Promise((resolve, reject) => {
+            session.send_async(
+                message,
+                GLib.PRIORITY_DEFAULT,
+                null,
+                (session, result) => {
+                    try {
+                        const stream = session.send_finish(result);
+                        const status = message.get_status();
+                        resolve({status, stream});
+                    } catch (e) {
+                        reject(new Error(`Request failed for ${url}: ${e.message}`));
+                    }
+                }
+            );
+        });
+    }
+
     _bytesToString(data) {
         return new TextDecoder('utf-8').decode(data);
     }
@@ -280,6 +323,241 @@ export const RedhatCdnAPI = class {
             !/^kernel-(?:core|modules|devel|headers|tools|doc|debug|rt|abi|uki|64k|zfcpdump|bootwrapper|kdump)/.test(pkg);
     }
 
+    _cdnCachePath() {
+        return GLib.build_filenamev([
+            GLib.get_user_config_dir(),
+            'release-monitor',
+            'cdn-kernel-cache.json',
+        ]);
+    }
+
+    _readCdnCache() {
+        try {
+            const file = Gio.File.new_for_path(this._cdnCachePath());
+            if (!file.query_exists(null)) {
+                return {};
+            }
+            const [, contents] = file.load_contents(null);
+            return JSON.parse(this._bytesToString(contents)) || {};
+        } catch (e) {
+            Logger.debug(`RedhatCdnAPI: CDN cache read failed: ${e.message}`);
+            return {};
+        }
+    }
+
+    _writeCdnCache(cache) {
+        try {
+            const dir = GLib.build_filenamev([
+                GLib.get_user_config_dir(),
+                'release-monitor',
+            ]);
+            GLib.mkdir_with_parents(dir, 0o755);
+            const payload = JSON.stringify(cache, null, 2);
+            Gio.File.new_for_path(this._cdnCachePath()).replace_contents(
+                payload,
+                null,
+                false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION,
+                null
+            );
+        } catch (e) {
+            Logger.warn(`RedhatCdnAPI: CDN cache write failed: ${e.message}`);
+        }
+    }
+
+    _parseRepomdPrimaryHref(xml) {
+        const blocks = xml.matchAll(/<data\b([^>]*)>([\s\S]*?)<\/data>/g);
+        for (const match of blocks) {
+            const type = (match[1].match(/\btype=["']([^"']+)["']/) || [])[1];
+            if (type !== 'primary') {
+                continue;
+            }
+            const href = (match[2].match(/\bhref=["']([^"']+)["']/) || [])[1];
+            if (href) {
+                return href;
+            }
+        }
+        throw new Error('repomd.xml has no primary metadata location');
+    }
+
+    _xmlAttr(attrs, name) {
+        const match = String(attrs || '').match(
+            new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`)
+        );
+        return match ? match[1] : '';
+    }
+
+    _unixToIso(unix) {
+        const n = parseInt(unix, 10);
+        if (!n) {
+            return null;
+        }
+        const date = new Date(n * 1000);
+        return Number.isNaN(date.getTime()) ? null : date.toISOString();
+    }
+
+    _resetPkgState(pkg) {
+        pkg.name = null;
+        pkg.arch = null;
+        pkg.epoch = 0;
+        pkg.version = null;
+        pkg.release = null;
+        pkg.timeFile = null;
+    }
+
+    _finishPkgState(pkg, major, arch, best) {
+        if (pkg.name !== 'kernel' || pkg.arch !== arch || !pkg.version || !pkg.release) {
+            this._resetPkgState(pkg);
+            return best;
+        }
+        const nvra = `kernel-${pkg.version}-${pkg.release}.${pkg.arch}`;
+        if (!this._majorMatchesPackage(nvra, major)) {
+            this._resetPkgState(pkg);
+            return best;
+        }
+        const evr = {
+            epoch: pkg.epoch || 0,
+            version: pkg.version,
+            release: pkg.release,
+            arch: pkg.arch,
+        };
+        if (!best || this.compareEvr(evr, best.evr) > 0) {
+            best = {
+                evr,
+                published_at: this._unixToIso(pkg.timeFile),
+            };
+        }
+        this._resetPkgState(pkg);
+        return best;
+    }
+
+    _consumePrimaryTags(xml, pkg, best, major, arch) {
+        const tagRe =
+            /<\/package>|<package\b[^>]*\/?>|<name>([^<]*)<\/name>|<arch>([^<]*)<\/arch>|<version\b([^>]*)\/?>|<time\b([^>]*)\/?>/g;
+        let match;
+        while ((match = tagRe.exec(xml)) !== null) {
+            const raw = match[0];
+            if (raw.startsWith('</package')) {
+                best = this._finishPkgState(pkg, major, arch, best);
+            } else if (raw.startsWith('<package')) {
+                this._resetPkgState(pkg);
+            } else if (raw.startsWith('<name')) {
+                pkg.name = (match[1] || '').trim();
+            } else if (raw.startsWith('<arch')) {
+                pkg.arch = (match[2] || '').trim();
+            } else if (raw.startsWith('<version')) {
+                pkg.epoch = parseInt(this._xmlAttr(match[3], 'epoch') || '0', 10) || 0;
+                pkg.version = this._xmlAttr(match[3], 'ver');
+                pkg.release = this._xmlAttr(match[3], 'rel');
+            } else if (raw.startsWith('<time')) {
+                pkg.timeFile = this._xmlAttr(match[4], 'file')
+                    || this._xmlAttr(match[4], 'build');
+            }
+        }
+        return best;
+    }
+
+    _scanPrimaryStream(istream, major, arch) {
+        const decompressor = Gio.ZlibDecompressor.new(Gio.ZlibCompressorFormat.GZIP);
+        const gz = Gio.ConverterInputStream.new(istream, decompressor);
+        const decoder = new TextDecoder('utf-8');
+        const chunkSize = 256 * 1024;
+        const pkg = {
+            name: null,
+            arch: null,
+            epoch: 0,
+            version: null,
+            release: null,
+            timeFile: null,
+        };
+        let carry = '';
+        let best = null;
+        try {
+            while (true) {
+                const bytes = gz.read_bytes(chunkSize, null);
+                if (!bytes || bytes.get_size() === 0) {
+                    break;
+                }
+                const text = carry + decoder.decode(bytes.get_data());
+                const cut = text.lastIndexOf('>');
+                if (cut < 0) {
+                    carry = text.length > 4096 ? text.slice(-4096) : text;
+                    continue;
+                }
+                best = this._consumePrimaryTags(text.slice(0, cut + 1), pkg, best, major, arch);
+                carry = text.slice(cut + 1);
+            }
+            if (carry) {
+                best = this._consumePrimaryTags(carry, pkg, best, major, arch);
+            }
+            best = this._finishPkgState(pkg, major, arch, best);
+        } finally {
+            try {
+                gz.close(null);
+            } catch (e) {
+                // ignore
+            }
+        }
+        if (!best || !best.evr) {
+            throw new Error(
+                `No kernel package for RHEL ${major} ${arch} in CDN primary.xml`
+            );
+        }
+        return best;
+    }
+
+    async _getLatestFromCdn(major, arch = 'x86_64') {
+        if (!this._hasClientCerts()) {
+            throw new Error('No RHEL CDN entitlement certificate configured');
+        }
+
+        const repoBase = this._repoBase(major, arch);
+        const repomdUrl = `${repoBase}repodata/repomd.xml`;
+        Logger.info(`RedhatCdnAPI: CDN repomd ${repomdUrl}`);
+        const repomd = await this._sendAndRead(repomdUrl, true);
+        if (repomd.status !== 200 || !repomd.data) {
+            throw new Error(`CDN repomd.xml HTTP ${repomd.status}`);
+        }
+
+        const href = this._parseRepomdPrimaryHref(this._bytesToString(repomd.data));
+        const cacheKey = `${major}:${arch}`;
+        const cache = this._readCdnCache();
+        const cached = cache[cacheKey];
+        if (cached && cached.primaryHref === href && cached.evr && cached.published_at) {
+            Logger.info(
+                `RedhatCdnAPI: CDN cache hit ${cacheKey} ${cached.evr.version}-${cached.evr.release}`
+            );
+            return {
+                evr: cached.evr,
+                published_at: cached.published_at,
+                primaryHref: href,
+                cached: true,
+            };
+        }
+
+        const primaryUrl = href.startsWith('http') ? href : `${repoBase}${href}`;
+        Logger.info(`RedhatCdnAPI: CDN primary ${primaryUrl}`);
+        const primary = await this._sendStream(primaryUrl, true);
+        if (primary.status !== 200 || !primary.stream) {
+            throw new Error(`CDN primary.xml.gz HTTP ${primary.status}`);
+        }
+
+        const hit = this._scanPrimaryStream(primary.stream, major, arch);
+        cache[cacheKey] = {
+            primaryHref: href,
+            evr: hit.evr,
+            published_at: hit.published_at || null,
+            updatedAt: new Date().toISOString(),
+        };
+        this._writeCdnCache(cache);
+        return {
+            evr: hit.evr,
+            published_at: hit.published_at || null,
+            primaryHref: href,
+            cached: false,
+        };
+    }
+
     _hydraKernelSearchUrl() {
         // Same KCS search distro-tools apollo/rherrata uses. Include RHBA/RHEA,
         // not only RHSA. Do not encode '*' — Solr needs the wildcard literal.
@@ -345,21 +623,45 @@ export const RedhatCdnAPI = class {
             );
         }
 
-        const tagName = `${best.version}-${best.release}`;
-        const advisoryId = bestMeta.id || '';
-        const htmlUrl = bestMeta.view_uri
-            || (advisoryId ? `https://access.redhat.com/errata/${advisoryId}` : '');
-        const kind = bestMeta.portal_advisory_type || 'Errata';
+        return {evr: best, advisory: bestMeta};
+    }
+
+    _kernelRelease(major, evr, {
+        source_method,
+        published_at = null,
+        html_url = null,
+        advisory_id = '',
+        body = null,
+    } = {}) {
+        const tagName = `${evr.version}-${evr.release}`;
+        const advisoryId = advisory_id || '';
         return {
             tag_name: tagName,
             version: tagName,
             name: `RHEL ${major} kernel ${tagName}`,
-            published_at: bestMeta.portal_publication_date || new Date().toISOString(),
-            html_url: htmlUrl || 'https://access.redhat.com/security/security-updates/',
-            body: `${advisoryId} (${kind}): kernel ${tagName} via Red Hat Hydra errata.`,
-            source_method: 'hydra',
+            published_at,
+            html_url: html_url || 'https://access.redhat.com/security/security-updates/',
+            body: body || `kernel ${tagName} via ${source_method}.`,
+            source_method,
             advisory_id: advisoryId,
         };
+    }
+
+    _releaseFromHydraAdvisory(major, evr, advisory, source_method) {
+        const advisoryId = (advisory && advisory.id) || '';
+        const htmlUrl = (advisory && advisory.view_uri)
+            || (advisoryId ? `https://access.redhat.com/errata/${advisoryId}` : '');
+        const kind = (advisory && advisory.portal_advisory_type) || 'Errata';
+        const via = source_method === 'cdn'
+            ? 'Red Hat CDN (Hydra errata overlay)'
+            : 'Red Hat Hydra errata';
+        return this._kernelRelease(major, evr, {
+            source_method,
+            published_at: (advisory && advisory.portal_publication_date) || null,
+            html_url: htmlUrl,
+            advisory_id: advisoryId,
+            body: `${advisoryId} (${kind}): kernel ${evr.version}-${evr.release} via ${via}.`,
+        });
     }
 
     async getLatestKernel(major, arch = 'x86_64') {
@@ -367,10 +669,68 @@ export const RedhatCdnAPI = class {
         if (!['8', '9', '10'].includes(majorStr)) {
             throw new Error(`Unsupported RHEL major version: ${major}`);
         }
+        const archStr = arch || 'x86_64';
 
-        // Public Hydra JSON — no entitlement, no primary.xml. Still spawn from
-        // gnome-shell via rhelCdnFetch.js so Soup I/O stays off the compositor.
-        return await this._getLatestFromHydra(majorStr, arch || 'x86_64');
+        // CDN NEVRA is ground truth when entitlement works. Hydra is overlay
+        // (advisory URL/date) and fallback. Spawned from gnome-shell via
+        // rhelCdnFetch.js so Soup I/O stays off the compositor.
+        const jobs = [this._getLatestFromHydra(majorStr, archStr)];
+        if (this._hasClientCerts()) {
+            jobs.push(this._getLatestFromCdn(majorStr, archStr));
+        }
+
+        const settled = await Promise.allSettled(jobs);
+        const hydraSettled = settled[0];
+        const cdnSettled = settled.length > 1 ? settled[1] : null;
+
+        const hydraHit = hydraSettled.status === 'fulfilled' ? hydraSettled.value : null;
+        const cdnHit = cdnSettled && cdnSettled.status === 'fulfilled' ? cdnSettled.value : null;
+
+        if (cdnSettled && cdnSettled.status === 'rejected') {
+            Logger.warn(`RedhatCdnAPI: CDN kernel lookup failed: ${cdnSettled.reason.message}`);
+        }
+        if (hydraSettled.status === 'rejected') {
+            Logger.warn(`RedhatCdnAPI: Hydra kernel lookup failed: ${hydraSettled.reason.message}`);
+        }
+
+        if (!cdnHit && !hydraHit) {
+            const cdnMsg = cdnSettled && cdnSettled.status === 'rejected'
+                ? cdnSettled.reason.message
+                : null;
+            const hydraMsg = hydraSettled.status === 'rejected'
+                ? hydraSettled.reason.message
+                : 'Hydra errata search failed';
+            throw new Error(cdnMsg ? `${cdnMsg}; ${hydraMsg}` : hydraMsg);
+        }
+
+        if (cdnHit && hydraHit) {
+            const cmp = this.compareEvr(cdnHit.evr, hydraHit.evr);
+            if (cmp > 0) {
+                return this._kernelRelease(majorStr, cdnHit.evr, {
+                    source_method: 'cdn',
+                    published_at: cdnHit.published_at || null,
+                });
+            }
+            if (cmp === 0) {
+                return this._releaseFromHydraAdvisory(
+                    majorStr, cdnHit.evr, hydraHit.advisory, 'cdn'
+                );
+            }
+            return this._releaseFromHydraAdvisory(
+                majorStr, hydraHit.evr, hydraHit.advisory, 'hydra'
+            );
+        }
+
+        if (cdnHit) {
+            return this._kernelRelease(majorStr, cdnHit.evr, {
+                source_method: 'cdn',
+                published_at: cdnHit.published_at || null,
+            });
+        }
+
+        return this._releaseFromHydraAdvisory(
+            majorStr, hydraHit.evr, hydraHit.advisory, 'hydra'
+        );
     }
 
     /**

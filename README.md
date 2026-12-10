@@ -7,7 +7,7 @@ Supports GNOME Shell 45–50 (Fedora 44 / GNOME 50 included).
 ## Features
 
 - Monitor multiple GitHub repositories and release-monitoring.org projects for new releases
-- Monitor RHEL 8/9/10 `kernel` packages via Red Hat Hydra errata (RHSA, RHBA, and RHEA) — early “RHEL shipped” signal
+- Monitor RHEL 8/9/10 `kernel` packages via `cdn.redhat.com` (when entitled) with Hydra errata overlay — “RHEL shipped” signal
 - Monitor Rocky `staging/rpms/kernel` branches (`r8`/`r9`/`r10` and `*-security`) — “ready to run `build-kernel.sh`” signal
 - Get desktop notifications when new releases are detected
 - View all monitored projects and their current releases in a preferences window
@@ -46,7 +46,7 @@ gnome-extensions enable release-monitor@atomicrocketturtle.com
 3. Choose a source:
    - **GitHub** — owner/organization and repository name
    - **release-monitoring.org** — project name
-   - **RHEL Kernel (errata)** — RHEL major 8, 9, or 10
+   - **RHEL Kernel (CDN / errata)** — RHEL major 8, 9, or 10
    - **Rocky Kernel (staging git)** — branch `r8`/`r9`/`r10` or `r8-security`/`r9-security`/`r10-security`
 
 4. The extension will automatically check for new releases every 30 minutes and notify you when a new release is detected.
@@ -59,24 +59,28 @@ gnome-extensions enable release-monitor@atomicrocketturtle.com
 
 | Signal | Source | Meaning | Next step |
 |--------|--------|---------|-----------|
-| RHEL errata | Hydra KCS (`portal_package:kernel*`) | RHEL published a new kernel NEVRA (RHSA or RHBA) | Wait for Rocky staging import |
+| RHEL kernel | `cdn.redhat.com` BaseOS `primary.xml` (Hydra overlay) | Newest `kernel` NEVRA in the repo | Wait for Rocky staging import |
 | Rocky staging git | `git.rockylinux.org/staging/rpms/kernel` tip | Staging branch updated | `build-kernel.sh rN-current` or `rN-security` |
 
 **Security channels** (`r8-security`, `r9-security`, `r10-security`) are Rocky-owned (separate SB certs / koji tags). Do **not** use RHEL errata for those — watch the Rocky git branches only.
 
 ## RHEL kernel monitoring
 
-Monitors track the newest `kernel` NEVRA for each RHEL major (`8` / `9` / `10`) on x86_64 from **Red Hat Hydra errata search** (`https://access.redhat.com/hydra/rest/search/kcs`). This is the early-warning signal when rebuilding Rocky kernels from shipping RHEL.
+Monitors track the newest `kernel` NEVRA for each RHEL major (`8` / `9` / `10`) on x86_64.
 
-No CDN entitlement is required. Hydra includes RHSA, RHBA, and RHEA, so a bugfix-only kernel bump is not missed (the Security Data CSAF index is RHSA-only). Among matching `.el{major}` packages, the highest EVR wins — EUS streams such as `el9_4` stay below current-stream `el9_8` on kernel numbering.
+**CDN first** (when Connect / Renew PEMs are present): stream-scan BaseOS `primary.xml.gz` from `cdn.redhat.com`. That is what is actually installable and stays current when Hydra search lags. `repomd.xml` is checked every cycle; the large primary file is only re-downloaded when its href changes.
+
+**Hydra overlay / fallback**: public KCS search (`https://access.redhat.com/hydra/rest/search/kcs`, RHSA/RHBA/RHEA). Used for the advisory URL and publication date when it has the same NEVRA, and as the only source when there is no entitlement. Hydra index lag is why CDN is preferred for the version.
+
+Among matching `.el{major}` packages, the highest EVR wins — EUS streams such as `el9_4` stay below current-stream `el9_8` on kernel numbering.
 
 Failed RHEL checks are shown in the report window (error text + last-checked date) instead of silently keeping stale data.
 
-Settings still has **RHEL CDN Entitlement** (Connect / Renew) for optional `cdn.redhat.com` access. Kernel NEVRA checks do not use those PEMs.
+Settings **RHEL CDN Entitlement** (Connect / Renew) is what makes CDN NEVRA checks work. Without PEMs, monitors still run on Hydra alone.
 
-### Optional: CDN entitlement (Connect / Renew)
+### CDN entitlement (Connect / Renew)
 
-Kernel monitoring does not need this. Use it only if you still want local entitlement PEMs.
+Needed for up-to-date kernel NEVRAs. Hydra-only mode still works without it, but can lag the repo by days.
 
 1. Install **Podman** if needed (`dnf install podman` / `apt install podman`).
 2. Activate a [Red Hat Developer Subscription](https://developers.redhat.com/) (or other subscription with BaseOS content).
@@ -172,16 +176,16 @@ Example Rocky staging entry:
 ### Known Limitations
 
 - **release-monitoring.org "Retrieved on" date**: The "Retrieved on (UTC)" date shown on the release-monitoring.org web interface is not exposed via their API v2. The extension uses the project's `updated_on` timestamp (when the project was last checked) as a fallback, which may not match the exact date when a specific version was first detected.
-- **EUS/AUS/SAP content paths** are not selected as the “latest” kernel; Hydra returns those advisories, but rpmvercmp of the main `kernel` NEVRA keeps current-stream (e.g. `el9_8`) above EUS (`el9_4`).
-- **RHEL “Published Date”** in the report is the Hydra `portal_publication_date` of the winning advisory.
-- **Podman** must be installed by the user only if you use optional Connect / auto-renew; the extension does not install system packages.
+- **EUS/AUS/SAP content paths** are not selected as the “latest” kernel; rpmvercmp of the main `kernel` NEVRA keeps current-stream (e.g. `el9_8`) above EUS (`el9_4`).
+- **RHEL “Published Date”** in the report is the Hydra errata date when Hydra has that NEVRA; otherwise it is the RPM `file` time from CDN `primary.xml`.
+- **Podman** must be installed by the user for Connect / auto-renew; the extension does not install system packages.
 - **Lookaside / koji readiness** is not polled; if staging git moves but sources are not on the Rocky staging CDN yet, `srpmproc fetch` in the builder toolkit will fail until they appear.
 
 ## Requirements
 
 - GNOME Shell 45 or later
 - Internet connection for checking releases
-- RHEL kernel monitors use public Hydra errata search (no subscription required)
+- RHEL kernel monitors use `cdn.redhat.com` when entitlement PEMs are installed, otherwise public Hydra errata search
 - Optional CDN Connect / Renew still needs Podman, an active Red Hat subscription, and GNOME Keyring
 
 ## Troubleshooting
@@ -192,7 +196,7 @@ If the extension doesn't work:
 2. Check for errors: `journalctl -f | grep -i "release-monitor"`
 3. Make sure you have an internet connection
 4. Verify the GitHub repository exists and has releases
-5. For RHEL kernel issues: run `./test-rhel-kernels.js` (expect `method: hydra` and an RHSA/RHBA URL). Report rows show `lastError` when Hydra search fails. Kernel fetch does not use CDN certs.
+5. For RHEL kernel issues: run `./test-rhel-kernels.js` (expect `method: cdn` when entitled, else `hydra`). Report rows show `lastError` when both CDN and Hydra fail.
 6. For Rocky staging: run `./test-rocky-kernels.js` — expect `method: rocky-git`
 7. On Wayland, after updating extension JS, prefer logout/login if disable/enable still runs old code
 
@@ -206,7 +210,7 @@ cd ~/src/gnome-release-monitor
 ./test-rhel-kernels.js 9             # one major
 ```
 
-Successful checks print `method: hydra` and the newest current-stream `kernel` NEVRA from errata.
+Successful checks print `method: cdn` (entitled) or `method: hydra` (no PEMs / CDN failed) and the newest current-stream `kernel` NEVRA.
 
 ### Rocky staging kernel fetch (CLI)
 

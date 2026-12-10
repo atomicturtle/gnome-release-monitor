@@ -327,6 +327,7 @@ export const ConfigManager = class {
                 html_url: release.html_url || null,
                 body: release.body || null,
                 source_method: release.source_method || null,
+                advisory_id: release.advisory_id || null,
                 commit_id: release.commit_id || null,
             };
             project.lastRelease = releaseToSave;
